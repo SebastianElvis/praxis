@@ -153,8 +153,11 @@ fn shape_and_nonzeros() {
     let pow = (s.max_products + 1).next_power_of_two();
     println!("shape: N = {}, n_c = {}, F_max = {}", s.n_vars, s.n_constraints, s.max_products);
     println!("F_p variables = {fp_vars} ({} bits), F_p relations = {rels}, carry bits = {}", fp_vars * 254, s.n_vars - fp_vars * 254);
+    let kb: u32 = f.enc.circuit.rels.iter().map(|r| r.k_len).sum();
+    let jb: u32 = f.enc.circuit.groups.iter().map(|g| g.j_len).sum();
+    println!("k bits = {kb}, groups = {}, j bits = {jb}", f.enc.circuit.groups.len());
     println!("n_c * nextpow2(F_max + 1) = {} (2^{:.2})", s.n_constraints * pow, ((s.n_constraints * pow) as f64).log2());
     println!("nonzero coefficients = {nz} (2^{:.2}), counted in {:?}", (nz as f64).log2(), t.elapsed());
-    assert!(s.n_vars < 4_000_000);
+    assert!(s.n_vars <= 800_000);
     assert!(s.n_constraints * pow <= 1 << 26);
 }

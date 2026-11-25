@@ -71,6 +71,11 @@ pub trait Backend: Sync + Send + 'static {
     fn gt_write(p: &Self::Gt, out: &mut Vec<u8>);
     fn g1_read(b: &[u8]) -> Option<Self::G1>;
     fn g2_read(b: &[u8]) -> Option<Self::G2>;
+    /// Read a point of the curve without the prime-order subgroup check.
+    /// Decompression puts the point on the curve. See [`crate::stream::ReaderSource::without_subgroup_checks`].
+    fn g2_read_no_subgroup_check(b: &[u8]) -> Option<Self::G2> {
+        Self::g2_read(b)
+    }
     fn gt_read(b: &[u8]) -> Option<Self::Gt>;
 }
 
@@ -200,17 +205,26 @@ fn select_sum<C: CurveGroup>(b: &[C::Affine], bits: &[bool]) -> C::Affine {
         .into_affine()
 }
 
-fn gen_muls<C: CurveGroup + PrimeGroup>(s: &[Fr]) -> Vec<C::Affine>
+/// The fixed-base tables of the two generators, built once (about 36 MB
+/// for `G_1` and 72 MB for `G_2`). Streamed encryption calls the
+/// multiplication once per row, so a table per call would cost too much.
+fn table<C>(cell: &'static std::sync::OnceLock<BatchMulPreprocessing<C>>) -> &'static BatchMulPreprocessing<C>
 where
-    C: ark_ec::ScalarMul<ScalarField = Fr, MulBase = C::Affine>,
+    C: CurveGroup + PrimeGroup + ark_ec::ScalarMul<ScalarField = Fr, MulBase = C::Affine>,
 {
-    if s.is_empty() {
-        return Vec::new();
-    }
-    let pre = BatchMulPreprocessing::new(C::generator(), s.len());
+    cell.get_or_init(|| BatchMulPreprocessing::new(C::generator(), 1 << 22))
+}
+
+fn gen_muls<C>(s: &[Fr], pre: &BatchMulPreprocessing<C>) -> Vec<C::Affine>
+where
+    C: CurveGroup + PrimeGroup + ark_ec::ScalarMul<ScalarField = Fr, MulBase = C::Affine>,
+{
     // Bound the memory of the projective intermediates.
     s.par_chunks(1 << 20).flat_map_iter(|c| pre.batch_mul(c)).collect()
 }
+
+static G1_TABLE: std::sync::OnceLock<BatchMulPreprocessing<G1Projective>> = std::sync::OnceLock::new();
+static G2_TABLE: std::sync::OnceLock<BatchMulPreprocessing<G2Projective>> = std::sync::OnceLock::new();
 
 impl Backend for Bn254Backend {
     type G1 = G1Affine;
@@ -224,15 +238,15 @@ impl Backend for Bn254Backend {
 
     fn g1_gen_muls(s: &[Fr]) -> Vec<G1Affine> {
         if crate::ct::constant_time_enabled() {
-            return crate::ct::gen_muls_sw::<ark_bn254::g1::Config>(s);
+            return crate::ct::g1_gen_muls_ct(s);
         }
-        gen_muls::<G1Projective>(s)
+        gen_muls(s, table(&G1_TABLE))
     }
     fn g2_gen_muls(s: &[Fr]) -> Vec<G2Affine> {
         if crate::ct::constant_time_enabled() {
-            return crate::ct::gen_muls_sw::<ark_bn254::g2::Config>(s);
+            return crate::ct::g2_gen_muls_ct(s);
         }
-        gen_muls::<G2Projective>(s)
+        gen_muls(s, table(&G2_TABLE))
     }
     fn gt_gen_mul(s: Fr) -> Gt254 {
         Gt254::generator() * s
@@ -332,6 +346,9 @@ impl Backend for Bn254Backend {
     }
     fn g2_read(b: &[u8]) -> Option<G2Affine> {
         G2Affine::deserialize_with_mode(b, Compress::Yes, Validate::Yes).ok()
+    }
+    fn g2_read_no_subgroup_check(b: &[u8]) -> Option<G2Affine> {
+        G2Affine::deserialize_with_mode(b, Compress::Yes, Validate::No).ok().filter(|p| p.is_on_curve())
     }
     fn gt_read(b: &[u8]) -> Option<Gt254> {
         Gt254::deserialize_with_mode(b, Compress::Yes, Validate::Yes).ok()

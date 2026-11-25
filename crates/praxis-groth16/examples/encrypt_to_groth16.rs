@@ -12,7 +12,7 @@ use ark_relations::lc;
 use ark_relations::r1cs::{ConstraintSynthesizer, ConstraintSystemRef, SynthesisError, Variable};
 use ark_snark::SNARK;
 use ark_std::rand::SeedableRng;
-use praxis::scheme::{decrypt_with_info, encrypt, setup};
+use praxis::scheme::{decrypt_from_reader, encrypt_to_writer, setup};
 use praxis::{Bn254Backend, Error, Preset};
 use praxis_bqs::{Padded, System};
 use praxis_groth16::Groth16Bqs;
@@ -61,13 +61,18 @@ fn main() {
     let t = Instant::now();
     let pp = setup(&sys, &preset).expect("params");
     let msg = b"released to whoever holds a Groth16 proof".to_vec();
-    let ct = encrypt::<Bn254Backend, _, _>(&pp, &msg, &mut rng);
-    println!("encrypt: {:.1} s (D = {}, n = {})", t.elapsed().as_secs_f64(), pp.params.d, pp.params.n);
+    // Stream the ciphertext to a file: neither side holds all of it.
+    let path = std::env::temp_dir().join(format!("praxis-groth16-{}.ct", std::process::id()));
+    let f = std::io::BufWriter::with_capacity(1 << 24, std::fs::File::create(&path).unwrap());
+    encrypt_to_writer::<Bn254Backend, _, _, _>(&pp, &msg, &mut rng, f).expect("encrypt");
+    let bytes = std::fs::metadata(&path).unwrap().len();
+    println!("encrypt: {:.1} s (D = {}, n = {}), {bytes} bytes", t.elapsed().as_secs_f64(), pp.params.d, pp.params.n);
 
     // Decrypt with the witness read off the proof.
     let w = enc.witness(&proof).expect("a valid proof gives a witness");
     let t = Instant::now();
-    let (out, info) = decrypt_with_info(&pp, &ct, &w).expect("decrypt");
+    let open = || std::io::BufReader::with_capacity(1 << 24, std::fs::File::open(&path).unwrap());
+    let (out, info) = decrypt_from_reader::<Bn254Backend, _, _>(&pp, open(), &w).expect("decrypt");
     assert_eq!(out, msg);
     println!("decrypt: {:.1} s, t = {}, {:?}", t.elapsed().as_secs_f64(), info.t, info.search);
     println!("message: {}", String::from_utf8_lossy(&out));
@@ -80,6 +85,7 @@ fn main() {
     // The honest witness with one flipped bit is rejected.
     let mut bad = w.clone();
     bad[1] = !bad[1];
-    assert_eq!(decrypt_with_info(&pp, &ct, &bad).err(), Some(Error::NotWitness));
+    assert_eq!(decrypt_from_reader::<Bn254Backend, _, _>(&pp, open(), &bad).err(), Some(Error::NotWitness));
+    std::fs::remove_file(&path).unwrap();
     println!("negative checks: ok");
 }

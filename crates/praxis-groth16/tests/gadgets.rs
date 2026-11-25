@@ -277,6 +277,100 @@ fn bounds_hold_for_all_relations() {
     b.mul(fp12(), &x, &x);
     let (c, _, _) = finish(b);
     for r in &c.rels {
-        assert!(r.mu <= 63 && r.k_len < 64 && r.j_len < 64);
+        assert!(r.k_len < 64 && r.lam > 0);
     }
+    for g in &c.groups {
+        assert!(g.mu < 254 && g.j_len < 64);
+    }
+}
+
+/// The class `h0 / h1` of `h = h0 + h1 w`.
+fn class(h: &Fq12) -> ark_bn254::Fq6 {
+    h.c0 * h.c1.inverse().unwrap()
+}
+
+#[test]
+fn class_mul_sq_and_line_pair() {
+    let mut rng = test_rng();
+    let (x, y) = (Fq12::rand(&mut rng), Fq12::rand(&mut rng));
+    let mut b = Builder::new();
+    let tx = b.alloc(&fq6_to(&class(&x)));
+    let ty = b.alloc(&fq6_to(&class(&y)));
+    let m = cls_mul(&mut b, &tx, &ty);
+    let s = cls_sq(&mut b, &tx);
+    assert_eq!(fq6_from(&b.vals_of(&m)), class(&(x * y)));
+    assert_eq!(fq6_from(&b.vals_of(&s)), class(&x.square()));
+    // Frobenius classes.
+    for k in 1..4 {
+        let mut fx = x;
+        fx.frobenius_map_in_place(k);
+        assert_eq!(fq6_from(&b.vals_of(&apply_map(frobenius_class(k), &tx))), class(&fx));
+    }
+    // The inverse has class -tau.
+    assert_eq!(-class(&x), class(&x.inverse().unwrap()));
+    let (c, w, ok) = finish(b);
+    assert_good(&c, &w, ok);
+    for out in [&m, &s] {
+        let v = var(&out[3]);
+        let cur = fq_from_big(&c.read_fp(&w, v));
+        assert!(!c.is_witness(&forge(&c, &w, v, &fq_big(cur + Fq::one()))));
+    }
+}
+
+#[test]
+fn line_pair_class_matches_native_lines() {
+    let mut rng = test_rng();
+    let a = (G1Affine::generator() * Fr::rand(&mut rng)).into_affine();
+    let cpt = (G1Affine::generator() * Fr::rand(&mut rng)).into_affine();
+    let q = (G2Projective::generator() * Fr::rand(&mut rng)).into_affine();
+    let d = (G2Projective::generator() * Fr::rand(&mut rng)).into_affine();
+    let (xa, ya) = a.xy().unwrap();
+    let (xc, yc) = cpt.xy().unwrap();
+    let dl = native::lines(Pt::from_affine(&d))[0];
+    let mut b = Builder::new();
+    let xav = b.fp(xa);
+    let yav = b.fp(ya);
+    let xcv = b.fp(xc);
+    let ycv = b.fp(yc);
+    let one = Lin::constant(Fq::one());
+    let av = fp_div(&mut b, &xav, &yav);
+    let acv = fp_div(&mut b, &xcv, &ycv);
+    let ccv = fp_div(&mut b, &one, &ycv);
+    let tv = g2_var(&mut b, &q);
+    let (lam, _) = g2_double(&mut b, &tv);
+    let (mu, nu) = line_coeffs_scaled(&mut b, &lam, &tv, &yav, &av);
+    let sigma = cls_line_pair(&mut b, &beta_a(&mu, &nu), &beta_c(&dl, &acv, &ccv));
+    let want = native::line_val(&native::lines(Pt::from_affine(&q))[0], xa, ya) * native::line_val(&dl, xc, yc);
+    assert_eq!(fq6_from(&b.vals_of(&sigma)), class(&want));
+    let (c, w, ok) = finish(b);
+    assert_good(&c, &w, ok);
+    // A wrong y_A breaks the scaled line relations.
+    assert!(!c.is_witness(&forge(&c, &w, var(&yav), &fq_big(ya + Fq::one()))));
+}
+
+#[test]
+fn grouped_mod_m_rejects_q_shift_cheat() {
+    // The cheat z' = x y - q (mod p) satisfies every mod-q constraint with
+    // the right carry, but the group constraint modulo M rejects it.
+    let mut rng = test_rng();
+    let (x, y) = (Fq::rand(&mut rng), Fq::rand(&mut rng));
+    let mut b = Builder::new();
+    let xv = b.fp(x);
+    let yv = b.fp(y);
+    let z = b.mul(fp(), std::slice::from_ref(&xv), &[yv]);
+    let (c, w, ok) = finish(b);
+    assert_good(&c, &w, ok);
+    let zq = x * y - fq_from_big(&q_big());
+    let mut bad = forge(&c, &w, var(&z[0]), &fq_big(zq));
+    // Choose k so that E = S - k p = q exactly: the mod-q constraint holds.
+    let r = &c.rels[0];
+    let (k, _) = c.rel_carry(r, &bad);
+    for i in 0..r.k_len {
+        bad[(r.k_start + i) as usize] = k.bit(i as u64);
+    }
+    // S = k p + q here, so E = q and the mod-q constraint holds.
+    use ark_ff::Zero;
+    assert!(c.rel_constraint(r).residual_bool(&bad).is_zero());
+    c.fill_carries(&mut bad);
+    assert!(!c.is_witness(&bad));
 }

@@ -1,34 +1,36 @@
-//! Fixed-base scalar multiplication with a uniform schedule (M7).
+//! Constant-time fixed-base scalar multiplication on BN254 (M7).
 //!
 //! Encryption multiplies the generators by its secret coins. A leak of the
-//! coins leaks the message. This module removes the secret-dependent
-//! branches and memory accesses at the group level:
+//! coins leaks the message. This module runs the same instructions and the
+//! same memory accesses for every scalar:
 //!
+//! - [`crate::ctfield`] gives `F_p` and `F_p2` arithmetic without
+//!   value-dependent branches (masked final subtraction, Fermat inversion).
+//! - The scalar leaves Montgomery form through the same arithmetic.
 //! - The scalar is recoded into signed 4-bit digits without branches.
-//! - Each window reads all 9 table entries and selects one by arithmetic
-//!   masking (multiplication by 0 or 1).
+//! - Each window reads all 9 table entries and selects one with masks.
 //! - The addition is the complete projective formula for `a = 0` curves of
 //!   Renes, Costello, and Batina (2016, Algorithm 7). It has no special
 //!   cases, so the identity and doubling need no branch.
+//! - The batch normalization replaces a zero `Z` by 1 with a mask, uses
+//!   Montgomery's trick, and inverts once by a fixed exponentiation.
 //!
-//! Limit: the base-field arithmetic of arkworks is not constant-time (its
-//! Montgomery reduction ends with a conditional subtraction). So this code
-//! removes the large leaks, but it does not give a full constant-time
-//! guarantee.
-//!
-//! [`set_constant_time`] turns the mode on or off. The default is on.
+//! The table holds multiples of the public generator, so its construction
+//! uses arkworks. [`set_constant_time`] turns the mode on or off. The
+//! default is on.
 
-use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
+use crate::ctfield::{fq_from_ct, fq_to_ct, fr_canonical, mask_is_zero, CtF, CtFq, CtFq2};
+use ark_bn254::{Fr, G1Affine, G1Projective, G2Affine, G2Projective};
+use ark_ec::short_weierstrass::SWCurveConfig;
 use ark_ec::{AffineRepr, CurveGroup, PrimeGroup};
-
-use ark_ff::{AdditiveGroup, BigInteger, Field, One, PrimeField, Zero};
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use zeroize::Zeroize;
 
 static CT: AtomicBool = AtomicBool::new(true);
 
-/// Turn the uniform-schedule mode on or off for fixed-base multiplication.
+/// Turn the constant-time mode on or off for fixed-base multiplication.
 pub fn set_constant_time(on: bool) {
     CT.store(on, Ordering::SeqCst);
 }
@@ -39,169 +41,226 @@ pub fn constant_time_enabled() -> bool {
 
 const W: usize = 4;
 const N_ENTRIES: usize = (1 << (W - 1)) + 1; // |digit| in 0..=8
+const N_BITS: usize = 254;
+const N_WIN: usize = N_BITS.div_ceil(W) + 1;
 
 /// A point in homogeneous projective coordinates `(X : Y : Z)`.
 #[derive(Clone, Copy)]
-struct Hom<F: Field> {
+struct Hom<F: CtF> {
     x: F,
     y: F,
     z: F,
 }
 
-impl<F: Field> Hom<F> {
-    fn identity() -> Self {
-        Self { x: F::zero(), y: F::one(), z: F::zero() }
+impl<F: CtF> Hom<F> {
+    fn identity(one: F) -> Self {
+        Self { x: F::zero(), y: one, z: F::zero() }
+    }
+
+    fn select(&self, o: &Self, mask: u64) -> Self {
+        Self { x: self.x.select(&o.x, mask), y: self.y.select(&o.y, mask), z: self.z.select(&o.z, mask) }
     }
 
     /// Complete addition for `y^2 = x^3 + b` (RCB16, Algorithm 7), `b3 = 3b`.
-    fn add(&self, o: &Self, b3: F) -> Self {
+    fn add(&self, o: &Self, b3: &F) -> Self {
         let (x1, y1, z1) = (self.x, self.y, self.z);
         let (x2, y2, z2) = (o.x, o.y, o.z);
-        let mut t0 = x1 * x2;
-        let mut t1 = y1 * y2;
-        let mut t2 = z1 * z2;
-        let mut t3 = x1 + y1;
-        let mut t4 = x2 + y2;
-        t3 *= t4;
-        t4 = t0 + t1;
-        t3 -= t4;
-        t4 = y1 + z1;
-        let mut x3 = y2 + z2;
-        t4 *= x3;
-        x3 = t1 + t2;
-        t4 -= x3;
-        x3 = x1 + z1;
-        let mut y3 = x2 + z2;
-        x3 *= y3;
-        y3 = t0 + t2;
-        y3 = x3 - y3;
+        let mut t0 = x1.mul(&x2);
+        let mut t1 = y1.mul(&y2);
+        let mut t2 = z1.mul(&z2);
+        let mut t3 = x1.add(&y1);
+        let mut t4 = x2.add(&y2);
+        t3 = t3.mul(&t4);
+        t4 = t0.add(&t1);
+        t3 = t3.sub(&t4);
+        t4 = y1.add(&z1);
+        let mut x3 = y2.add(&z2);
+        t4 = t4.mul(&x3);
+        x3 = t1.add(&t2);
+        t4 = t4.sub(&x3);
+        x3 = x1.add(&z1);
+        let mut y3 = x2.add(&z2);
+        x3 = x3.mul(&y3);
+        y3 = t0.add(&t2);
+        y3 = x3.sub(&y3);
         x3 = t0.double();
-        t0 += x3;
-        t2 *= b3;
-        let mut z3 = t1 + t2;
-        t1 -= t2;
-        y3 *= b3;
-        x3 = t4 * y3;
-        t2 = t3 * t1;
-        x3 = t2 - x3;
-        y3 *= t0;
-        t1 *= z3;
-        y3 = t1 + y3;
-        t0 *= t3;
-        z3 *= t4;
-        z3 += t0;
+        t0 = x3.add(&t0);
+        t2 = b3.mul(&t2);
+        let mut z3 = t1.add(&t2);
+        t1 = t1.sub(&t2);
+        y3 = b3.mul(&y3);
+        x3 = t4.mul(&y3);
+        t2 = t3.mul(&t1);
+        x3 = t2.sub(&x3);
+        y3 = y3.mul(&t0);
+        t1 = t1.mul(&z3);
+        y3 = t1.add(&y3);
+        t0 = t0.mul(&t3);
+        z3 = z3.mul(&t4);
+        z3 = z3.add(&t0);
         Self { x: x3, y: y3, z: z3 }
     }
 }
 
 /// Branch-free signed recoding: digits in `[-8, 8]` with `k = sum d_i 16^i`.
-fn recode(bits: &[bool]) -> Vec<i8> {
-    let n_win = bits.len().div_ceil(W);
-    let mut out = Vec::with_capacity(n_win + 1);
+fn recode(limbs: &[u64; 4]) -> [i8; N_WIN] {
+    let mut out = [0i8; N_WIN];
     let mut carry: i32 = 0;
-    for i in 0..n_win {
-        let mut nib: i32 = 0;
-        for b in 0..W {
-            let idx = i * W + b;
-            let bit = if idx < bits.len() { bits[idx] as i32 } else { 0 };
-            nib |= bit << b;
-        }
+    for (i, o) in out.iter_mut().enumerate().take(N_WIN - 1) {
+        let bit = i * W;
+        let nib = ((limbs[bit / 64] >> (bit % 64)) & 0xF) as i32;
         let v = nib + carry; // 0..=16
         let c = (v + 8) >> 4; // 1 if v >= 8
-        out.push((v - (c << 4)) as i8);
+        *o = (v - (c << 4)) as i8;
         carry = c;
     }
-    out.push(carry as i8);
+    out[N_WIN - 1] = carry as i8;
     out
 }
 
-/// Field element 0 or 1 without a branch on the secret.
-fn bit<F: Field>(b: u64) -> F {
-    F::from(b)
+/// The curve-specific data of the constant-time multiplication.
+struct Curve<F: CtF> {
+    b3: F,
+    one: F,
+    /// `table[i][j] = j 16^i G` for `j` in `0..=8`.
+    table: Vec<[Hom<F>; N_ENTRIES]>,
 }
 
-/// Fixed-base multiplication with the uniform schedule, for `a = 0` curves.
-pub fn gen_muls_sw<P: SWCurveConfig>(scalars: &[P::ScalarField]) -> Vec<Affine<P>> {
-    assert!(P::COEFF_A.is_zero(), "the formulas need a = 0");
-    let b3 = P::COEFF_B.double() + P::COEFF_B;
-    let n_bits = P::ScalarField::MODULUS_BIT_SIZE as usize;
-    let n_win = n_bits.div_ceil(W) + 1;
-    // table[i][j] = j 16^i G for j in 0..=8.
-    let mut base = Projective::<P>::generator();
-    let mut table: Vec<Vec<Hom<P::BaseField>>> = Vec::with_capacity(n_win);
-    for _ in 0..n_win {
-        let mut row = Vec::with_capacity(N_ENTRIES);
-        let mut acc = Projective::<P>::zero();
-        for _ in 0..N_ENTRIES {
+fn build<C, F: CtF>(b3: F, one: F, conv: impl Fn(&C::Affine) -> (F, F)) -> Curve<F>
+where
+    C: CurveGroup + PrimeGroup,
+{
+    let mut base = C::generator();
+    let mut table = Vec::with_capacity(N_WIN);
+    for _ in 0..N_WIN {
+        let mut acc = C::zero();
+        let row: [Hom<F>; N_ENTRIES] = std::array::from_fn(|_| {
             let a = acc.into_affine();
-            row.push(match a.xy() {
-                Some((x, y)) => Hom { x, y, z: P::BaseField::one() },
-                None => Hom::identity(),
-            });
             acc += base;
-        }
+            if a.is_zero() {
+                Hom::identity(one)
+            } else {
+                let (x, y) = conv(&a);
+                Hom { x, y, z: one }
+            }
+        });
         table.push(row);
         for _ in 0..W {
             base.double_in_place();
         }
     }
-    let homs: Vec<Hom<P::BaseField>> = scalars
-        .par_iter()
-        .map(|s| {
-            let mut bits = s.into_bigint().to_bits_le();
-            bits.truncate(n_bits);
-            let mut digits = recode(&bits);
-            bits.zeroize();
-            let mut acc = Hom::<P::BaseField>::identity();
-            for (i, d) in digits.iter().enumerate() {
-                let d = *d as i32;
-                let neg = ((d >> 31) & 1) as u64; // 1 if d < 0
-                let abs = ((d ^ -(neg as i32)) + neg as i32) as u64;
-                let mut sel = Hom { x: P::BaseField::zero(), y: P::BaseField::zero(), z: P::BaseField::zero() };
-                for (j, e) in table[i].iter().enumerate() {
-                    // m = 1 exactly when j == abs, without a branch.
-                    let diff = (j as u64) ^ abs;
-                    let m = 1 ^ ((diff | diff.wrapping_neg()) >> 63);
-                    let mf: P::BaseField = bit(m);
-                    sel.x += e.x * mf;
-                    sel.y += e.y * mf;
-                    sel.z += e.z * mf;
-                }
-                // Negate y when d < 0: y * (1 - 2 neg).
-                let sign = P::BaseField::one() - bit::<P::BaseField>(neg).double();
-                sel.y *= sign;
-                acc = acc.add(&sel, b3);
-            }
-            digits.zeroize();
-            acc
+    Curve { b3, one, table }
+}
+
+fn g1_curve() -> &'static Curve<CtFq> {
+    static C: OnceLock<Curve<CtFq>> = OnceLock::new();
+    C.get_or_init(|| {
+        let b = fq_to_ct(&ark_bn254::g1::Config::COEFF_B);
+        let b3 = b.add(&b).add(&b);
+        build::<G1Projective, _>(b3, CtFq::one(), |p: &G1Affine| (fq_to_ct(&p.x), fq_to_ct(&p.y)))
+    })
+}
+
+fn g2_curve() -> &'static Curve<CtFq2> {
+    static C: OnceLock<Curve<CtFq2>> = OnceLock::new();
+    C.get_or_init(|| {
+        let b = CtFq2::from_ark(&ark_bn254::g2::Config::COEFF_B);
+        let b3 = b.add(&b).add(&b);
+        let one = CtFq2 { c0: CtFq::one(), c1: CtFq::zero() };
+        build::<G2Projective, _>(b3, one, |p: &G2Affine| (CtFq2::from_ark(&p.x), CtFq2::from_ark(&p.y)))
+    })
+}
+
+/// `[s] G` in homogeneous coordinates, with the uniform schedule.
+fn mul_one<F: CtF>(cv: &Curve<F>, s: &Fr) -> Hom<F> {
+    let mut limbs = fr_canonical(s);
+    let mut digits = recode(&limbs);
+    limbs.zeroize();
+    let mut acc = Hom::identity(cv.one);
+    for (i, d) in digits.iter().enumerate() {
+        let d = *d as i64;
+        let neg = ((d >> 63) & 1) as u64; // 1 if d < 0
+        let abs = ((d ^ -(neg as i64)) + neg as i64) as u64;
+        let mut sel = cv.table[i][0];
+        for (j, e) in cv.table[i].iter().enumerate().skip(1) {
+            sel = sel.select(e, mask_is_zero((j as u64) ^ abs));
+        }
+        let ny = sel.y.neg();
+        sel.y = sel.y.select(&ny, neg.wrapping_neg());
+        acc = acc.add(&sel, &cv.b3);
+    }
+    digits.zeroize();
+    acc
+}
+
+/// Normalize to affine `(x, y, is_identity_mask)` with one inversion per batch.
+fn normalize<F: CtF>(cv: &Curve<F>, pts: &[Hom<F>]) -> Vec<(F, F, u64)> {
+    // Replace Z = 0 by 1 so that the product has an inverse.
+    let zero_masks: Vec<u64> = pts.iter().map(|p| p.z.is_zero_mask()).collect();
+    let zs: Vec<F> = pts.iter().zip(&zero_masks).map(|(p, m)| p.z.select(&cv.one, *m)).collect();
+    // Montgomery's trick: prefix products, one inversion, back-propagation.
+    let mut prefix = Vec::with_capacity(zs.len());
+    let mut acc = cv.one;
+    for z in &zs {
+        prefix.push(acc);
+        acc = acc.mul(z);
+    }
+    let mut inv = acc.inverse();
+    let mut out = vec![(F::zero(), F::zero(), 0u64); pts.len()];
+    for i in (0..pts.len()).rev() {
+        let zi = inv.mul(&prefix[i]);
+        inv = inv.mul(&zs[i]);
+        out[i] = (pts[i].x.mul(&zi), pts[i].y.mul(&zi), zero_masks[i]);
+    }
+    out
+}
+
+fn gen_muls<F: CtF, A: Send>(cv: &Curve<F>, scalars: &[Fr], to_affine: impl Fn(&(F, F, u64)) -> A + Sync) -> Vec<A> {
+    scalars
+        .par_chunks(1024)
+        .flat_map_iter(|ch| {
+            let homs: Vec<Hom<F>> = ch.iter().map(|s| mul_one(cv, s)).collect();
+            normalize(cv, &homs).iter().map(&to_affine).collect::<Vec<A>>()
         })
-        .collect();
-    // Batch normalization (public outputs).
-    let mut zs: Vec<P::BaseField> = homs.iter().map(|h| h.z).collect();
-    ark_ff::batch_inversion(&mut zs);
-    homs.iter()
-        .zip(zs)
-        .map(|(h, zi)| if h.z.is_zero() { Affine::<P>::identity() } else { Affine::<P>::new_unchecked(h.x * zi, h.y * zi) })
         .collect()
+}
+
+/// `[s] G_1` for each scalar, in constant time.
+pub fn g1_gen_muls_ct(scalars: &[Fr]) -> Vec<G1Affine> {
+    gen_muls(g1_curve(), scalars, |(x, y, z)| {
+        // The output point is public, so this branch leaks nothing new.
+        if *z == !0 {
+            G1Affine::identity()
+        } else {
+            G1Affine::new_unchecked(fq_from_ct(x), fq_from_ct(y))
+        }
+    })
+}
+
+/// `[s] G_2` for each scalar, in constant time.
+pub fn g2_gen_muls_ct(scalars: &[Fr]) -> Vec<G2Affine> {
+    gen_muls(g2_curve(), scalars, |(x, y, z)| {
+        if *z == !0 {
+            G2Affine::identity()
+        } else {
+            G2Affine::new_unchecked(x.to_ark(), y.to_ark())
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ark_bn254::{Fr, G1Projective, G2Projective};
-    use ark_ff::UniformRand;
+    use ark_ff::{One, UniformRand, Zero};
     use ark_std::test_rng;
 
     #[test]
     fn matches_arkworks() {
         let mut rng = test_rng();
-        let mut s: Vec<Fr> = (0..50).map(|_| Fr::rand(&mut rng)).collect();
-        s.push(Fr::zero());
-        s.push(Fr::one());
-        s.push(-Fr::one());
-        s.push(Fr::from(8u64));
-        let g1 = gen_muls_sw::<ark_bn254::g1::Config>(&s);
-        let g2 = gen_muls_sw::<ark_bn254::g2::Config>(&s);
+        let mut s: Vec<Fr> = (0..300).map(|_| Fr::rand(&mut rng)).collect();
+        s.extend([Fr::zero(), Fr::one(), -Fr::one(), Fr::from(8u64), Fr::from(16u64), -Fr::from(8u64)]);
+        let g1 = g1_gen_muls_ct(&s);
+        let g2 = g2_gen_muls_ct(&s);
         for (i, x) in s.iter().enumerate() {
             assert_eq!(g1[i], (G1Projective::generator() * x).into_affine());
             assert_eq!(g2[i], (G2Projective::generator() * x).into_affine());
@@ -210,12 +269,48 @@ mod tests {
 
     #[test]
     fn recode_roundtrip() {
-        for k in [0u64, 1, 7, 8, 15, 16, 255, 0x8888_8888, u64::MAX] {
-            let bits: Vec<bool> = (0..64).map(|i| k >> i & 1 == 1).collect();
-            let d = recode(&bits);
-            let v: i128 = d.iter().enumerate().map(|(i, x)| (*x as i128) << (4 * i)).sum();
-            assert_eq!(v, k as i128);
+        let mut rng = test_rng();
+        for _ in 0..200 {
+            let s = Fr::rand(&mut rng);
+            let d = recode(&fr_canonical(&s));
             assert!(d.iter().all(|x| (-8..=8).contains(x)));
+            let mut acc = Fr::zero();
+            for x in d.iter().rev() {
+                acc = acc * Fr::from(16u64) + if *x < 0 { -Fr::from((-*x) as u64) } else { Fr::from(*x as u64) };
+            }
+            assert_eq!(acc, s);
         }
+    }
+
+    /// Rough timing check: scalars with very different bit patterns take the
+    /// same time. Run with `cargo test --release -p praxis -- --ignored timing`.
+    #[test]
+    #[ignore]
+    fn timing_does_not_depend_on_scalar() {
+        let mut rng = test_rng();
+        let classes: Vec<(&str, Vec<Fr>)> = vec![
+            ("zero", vec![Fr::zero(); 4096]),
+            ("one", vec![Fr::one(); 4096]),
+            ("random", (0..4096).map(|_| Fr::rand(&mut rng)).collect()),
+            ("minus one", vec![-Fr::one(); 4096]),
+        ];
+        let cv = g1_curve();
+        // Interleave the classes and keep the best of many rounds, so that
+        // other load on the machine affects all classes alike.
+        let mut times = vec![f64::MAX; classes.len()];
+        for _ in 0..30 {
+            for (k, (_, s)) in classes.iter().enumerate() {
+                let t = std::time::Instant::now();
+                for x in s {
+                    std::hint::black_box(mul_one(cv, std::hint::black_box(x)));
+                }
+                times[k] = times[k].min(t.elapsed().as_secs_f64());
+            }
+        }
+        for ((name, s), t) in classes.iter().zip(&times) {
+            println!("{name:>10}: {:.3} us per multiplication", t * 1e6 / s.len() as f64);
+        }
+        let (lo, hi) = times.iter().fold((f64::MAX, 0f64), |(a, b), t| (a.min(*t), b.max(*t)));
+        assert!(hi / lo < 1.05, "timing spread {:.3}", hi / lo);
     }
 }

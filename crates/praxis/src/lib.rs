@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod ct;
+pub mod ctfield;
 pub mod domain;
 pub mod error;
 pub mod ext;
@@ -16,6 +17,7 @@ pub mod qap;
 pub mod ring;
 pub mod scheme;
 pub mod search;
+pub mod stream;
 pub mod weights;
 
 pub use error::{Error, Result};

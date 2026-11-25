@@ -5,14 +5,14 @@
 //! index `6a + 2b + c` is `c_a.c_b.c_c` of `Fq12 { c0, c1 }`.
 
 use ark_bn254::{Fq, Fq12, Fq2, Fq6, Fr};
-use ark_ff::{BigInt, Field, PrimeField, Zero};
+use ark_ff::{BigInt, Field, One, PrimeField, Zero};
 use num_bigint::BigUint;
 use std::sync::OnceLock;
 
 /// Bits that represent one `F_p` value. A value is `sum_s 2^s x_s`, in `[0, 2^254)`.
 pub const NBITS: usize = 254;
 /// Bits in one limb of the left factor of a product.
-pub const LIMB: usize = 32;
+pub const LIMB: usize = 8;
 
 /// `p` as an integer.
 pub fn p_big() -> BigUint {
@@ -186,4 +186,54 @@ pub fn psi_consts() -> (Fq2, Fq2) {
 /// `b' = 3 / xi`, the constant of the twist `E': y^2 = x^3 + b'`.
 pub fn twist_b() -> Fq2 {
     Fq2::new(3u64.into(), 0u64.into()) * xi().inverse().unwrap()
+}
+
+pub fn fq6_to(x: &Fq6) -> [Fq; 6] {
+    [x.c0.c0, x.c0.c1, x.c1.c0, x.c1.c1, x.c2.c0, x.c2.c1]
+}
+
+pub fn fq6_from(c: &[Fq]) -> Fq6 {
+    assert_eq!(c.len(), 6);
+    Fq6::new(Fq2::new(c[0], c[1]), Fq2::new(c[2], c[3]), Fq2::new(c[4], c[5]))
+}
+
+/// The unit vector `e_i` of `F_p6`.
+pub fn fq6_unit(i: usize) -> Fq6 {
+    let mut c = [Fq::zero(); 6];
+    c[i] = Fq::from(1u64);
+    fq6_from(&c)
+}
+
+/// `F_p6 = F_p2[v]/(v^3 - xi)`, coordinate `2b + c` is `c_b.c_c`.
+pub fn fp6() -> &'static Algebra {
+    static A: OnceLock<Algebra> = OnceLock::new();
+    A.get_or_init(|| Algebra::from_mul(6, |i, j| fq6_to(&(fq6_unit(i) * fq6_unit(j))).to_vec()))
+}
+
+/// The matrix of an `F_p`-linear map on `F_p6` (same layout as [`LinMap`]).
+pub fn fq6_linmap(f: impl Fn(Fq6) -> Fq6) -> LinMap {
+    (0..6)
+        .map(|i| fq6_to(&f(fq6_unit(i))).iter().enumerate().filter(|(_, m)| !m.is_zero()).map(|(k, m)| (k, *m)).collect())
+        .collect()
+}
+
+/// The class map of the Frobenius `x -> x^(p^k)` on `F_p12^* / F_p6^*`:
+/// `Frob_k(tau + w) = Frob_k(tau) + kappa_k w`, so the new class is
+/// `Frob_k(tau) / kappa_k`. It is `F_p`-linear in `tau`.
+pub fn frobenius_class(k: usize) -> &'static LinMap {
+    static F: OnceLock<Vec<LinMap>> = OnceLock::new();
+    &F.get_or_init(|| {
+        (0..4)
+            .map(|k| {
+                let mut w = Fq12::new(Fq6::zero(), Fq6::one());
+                w.frobenius_map_in_place(k);
+                assert!(w.c0.is_zero());
+                let kinv = w.c1.inverse().unwrap();
+                fq6_linmap(|mut t| {
+                    t.frobenius_map_in_place(k);
+                    t * kinv
+                })
+            })
+            .collect()
+    })[k]
 }

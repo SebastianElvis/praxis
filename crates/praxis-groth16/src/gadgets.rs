@@ -5,8 +5,8 @@
 
 use crate::builder::{Builder, Lin, QExpr};
 use crate::consts::*;
-use ark_bn254::{Fq, Fq12, Fq2};
-use ark_ff::{Field, Zero};
+use ark_bn254::{Fq, Fq12, Fq2, Fq6};
+use ark_ff::{AdditiveGroup, Field, One, Zero};
 use num_bigint::BigUint;
 use praxis_bqs::{Constraint, LinComb, Product};
 
@@ -38,9 +38,9 @@ pub fn fp2_conj(x: &[Lin]) -> Ext {
     vec![x[0].clone(), x[1].neg()]
 }
 
-/// Apply an `F_p`-linear map of `F_p12`.
+/// Apply an `F_p`-linear map (of `F_p12` or `F_p6`).
 pub fn apply_map(m: &LinMap, x: &[Lin]) -> Ext {
-    let mut out = vec![Lin::zero(); 12];
+    let mut out = vec![Lin::zero(); m.len()];
     for (i, img) in m.iter().enumerate() {
         if x[i].is_zero() {
             continue;
@@ -269,4 +269,153 @@ pub fn bits_exclusive(b: &mut Builder, b1: &Lin, b2: &Lin) {
         _ => panic!("not a bit"),
     };
     b.raw(Constraint { products: vec![Product { a: LinComb::unit(idx(b1)), b: LinComb::unit(idx(b2)) }], c: LinComb::zero() });
+}
+
+// ---------------------------------------------------------------------
+// Classes in F_p12^* / F_p6^*.
+//
+// An element `h = h0 + h1 w` with `h1 != 0` has the class of `tau + w`,
+// `tau = h0 / h1` in `F_p6`. Elements of `F_p6^*` are `r`-th powers, so
+// the final check only needs classes. A class costs 6 `F_p` values.
+// ---------------------------------------------------------------------
+
+/// The coordinates of `v` in `F_p6`.
+pub fn v6() -> [Fq; 6] {
+    fq6_to(&Fq6::new(Fq2::zero(), Fq2::one(), Fq2::zero()))
+}
+
+fn n_atoms(x: &[Lin]) -> usize {
+    let mut s: Vec<_> = x.iter().flat_map(|l| l.terms.iter().map(|t| t.0)).collect();
+    s.sort();
+    s.dedup();
+    s.len()
+}
+
+/// Add `g x y` for every coordinate `k` into `qs`, with the factor that has
+/// fewer atoms on the left.
+fn add_mul6(qs: &mut [QExpr], x: &[Lin], y: &[Lin], g: Fq) {
+    let (l, r) = if n_atoms(x) <= n_atoms(y) { (x, y) } else { (y, x) };
+    for (k, q) in qs.iter_mut().enumerate() {
+        q.add_alg(fp6(), l, r, k, g);
+    }
+}
+
+/// Enforce `t3 (t1 + t2) = t1 t2 + v`, that is,
+/// `(t1 + w)(t2 + w) = (t1 + t2)(t3 + w)`.
+pub fn cls_enforce_mul(b: &mut Builder, t1: &[Lin], t2: &[Lin], t3: &[Lin]) {
+    let one = Fq::one();
+    let mut qs = vec![QExpr::default(); 6];
+    let s = ext_add(t1, t2);
+    for (k, q) in qs.iter_mut().enumerate() {
+        q.add_alg(fp6(), t3, &s, k, one);
+    }
+    add_mul6(&mut qs, t1, t2, -one);
+    for (q, vk) in qs.into_iter().zip(v6()) {
+        let mut q = q;
+        q.c -= vk;
+        b.enforce(q);
+    }
+}
+
+/// The class of `(t1 + w)(t2 + w)`.
+pub fn cls_mul(b: &mut Builder, t1: &[Lin], t2: &[Lin]) -> Ext {
+    let (x, y) = (fq6_from(&b.vals_of(t1)), fq6_from(&b.vals_of(t2)));
+    let v = fq6_from(&v6());
+    let t3 = b.alloc(&fq6_to(&((x * y + v) * (x + y).inverse().unwrap_or_default())));
+    cls_enforce_mul(b, t1, t2, &t3);
+    t3
+}
+
+/// The class of `(t + w)^2`: `t' (2 t) = t^2 + v`.
+pub fn cls_sq(b: &mut Builder, t: &[Lin]) -> Ext {
+    let x = fq6_from(&b.vals_of(t));
+    let v = fq6_from(&v6());
+    let t2 = b.alloc(&fq6_to(&((x.square() + v) * x.double().inverse().unwrap_or_default())));
+    let one = Fq::one();
+    let tt = ext_scale(t, Fq::from(2u64));
+    for (k, vk) in v6().into_iter().enumerate() {
+        let mut q = QExpr::default();
+        q.add_alg(fp6(), &t2, &tt, k, one);
+        q.add_alg(fp6(), t, t, k, -one);
+        q.c -= vk;
+        b.enforce(q);
+    }
+    t2
+}
+
+/// The class `sigma` of `(1 + ba w)(1 + bc w)`:
+/// `sigma (ba + bc) = 1 + ba bc v`.
+pub fn cls_line_pair(b: &mut Builder, ba: &[Lin], bc: &[Lin]) -> Ext {
+    let (x, y) = (fq6_from(&b.vals_of(ba)), fq6_from(&b.vals_of(bc)));
+    let v = fq6_from(&v6());
+    let sv = (Fq6::one() + x * y * v) * (x + y).inverse().unwrap_or_default();
+    let sigma = b.alloc(&fq6_to(&sv));
+    let one = Fq::one();
+    let s = ext_add(ba, bc);
+    let bav = apply_map(&fq6_linmap(|e| e * v), ba);
+    let mut qs = vec![QExpr::default(); 6];
+    for (k, q) in qs.iter_mut().enumerate() {
+        q.add_alg(fp6(), &sigma, &s, k, one);
+    }
+    add_mul6(&mut qs, bc, &bav, -one);
+    for (k, mut q) in qs.into_iter().enumerate() {
+        if k == 0 {
+            q.c -= one;
+        }
+        b.enforce(q);
+    }
+    sigma
+}
+
+/// Line values of a Miller step, scaled by `1 / y_A`:
+/// `mu' y_A = lambda x_T - y_T` and `nu' = lambda a` with `a = x_A / y_A`.
+/// The scaled line at `A` is `1 + (mu' v - nu') w`.
+pub fn line_coeffs_scaled(b: &mut Builder, lam: &[Lin], t: &G2Var, ya: &Lin, a: &Lin) -> (Ext, Ext) {
+    let one = Fq::one();
+    let lv = fq2_of(&b.vals_of(lam));
+    let tv = t.val(b);
+    let yav = b.val(ya);
+    let av = b.val(a);
+    let mu = b.alloc(&fq2_to(&((lv * tv.x - tv.y) * Fq2::new(yav.inverse().unwrap_or_default(), Fq::zero()))));
+    let ya2 = vec![ya.clone(), Lin::zero()];
+    for k in 0..2 {
+        let mut q = QExpr::default();
+        q.add_alg(fp2(), &ya2, &mu, k, one);
+        q.add_alg(fp2(), lam, &t.x, k, -one);
+        q.add_lin(&t.y[k], one);
+        b.enforce(q);
+    }
+    let a2 = vec![a.clone(), Lin::zero()];
+    let nu = b.alloc(&fq2_to(&(lv * Fq2::new(av, Fq::zero()))));
+    b.enforce_mul(fp2(), &a2, lam, &nu);
+    (mu, nu)
+}
+
+/// `beta` of the scaled line at `A`: `mu' v - nu'` in `F_p6`.
+pub fn beta_a(mu: &[Lin], nu: &[Lin]) -> Ext {
+    vec![nu[0].neg(), nu[1].neg(), mu[0].clone(), mu[1].clone(), Lin::zero(), Lin::zero()]
+}
+
+/// `beta` of a fixed line at `C`, scaled by `1 / y_C`:
+/// `mu_d c' v - lambda_d a_C` with `a_C = x_C / y_C`, `c' = 1 / y_C`.
+pub fn beta_c(line: &crate::native::Line, ac: &Lin, cc: &Lin) -> Ext {
+    vec![
+        ac.scale(-line.lambda.c0),
+        ac.scale(-line.lambda.c1),
+        cc.scale(line.mu.c0),
+        cc.scale(line.mu.c1),
+        Lin::zero(),
+        Lin::zero(),
+    ]
+}
+
+/// A new value `z = x / y` in `F_p`, with the relation `z y = x`.
+pub fn fp_div(b: &mut Builder, x: &Lin, y: &Lin) -> Lin {
+    let zv = b.val(x) * b.val(y).inverse().unwrap_or_default();
+    let z = b.fp(zv);
+    let mut q = QExpr::default();
+    q.add_prod(y, &z, Fq::one());
+    q.add_lin(x, -Fq::one());
+    b.enforce(q);
+    z
 }

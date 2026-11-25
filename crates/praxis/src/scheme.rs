@@ -8,6 +8,7 @@ use crate::params::{Params, Preset};
 use crate::qap::Qap;
 use crate::ring::Matrix;
 use crate::search::{baby_steps_for, search, SearchStats};
+use crate::stream::{MemSource, ReaderSource, Sink, Source, VecSink, WriterSink};
 use crate::weights::{cancellation, weights, xi, Grid, CROSS, KIND_V};
 use ark_bn254::Fr;
 use ark_ff::{Field, One, UniformRand, Zero};
@@ -164,44 +165,129 @@ fn nonzero<R: Rng>(rng: &mut R) -> Fr {
     }
 }
 
-/// The scalars of `ct_2` before the multiplication by the generator.
-struct Ct2Scalars {
-    h0: Vec<Fr>,
-    h1: Vec<Fr>,
-    s: Vec<Fr>,
-    b_quo: Vec<Fr>,
-    b_rem: Vec<Fr>,
-    b_tie: Vec<Fr>,
-    b_cross: Vec<Fr>,
+/// Chunk length for streamed parts (scalars and points of one chunk are alive at once).
+const CHUNK: usize = 1 << 18;
+
+/// The secret scalars that the parts of `Enc` derive from.
+struct EncState<'a> {
+    c: Coins,
+    p: &'a Params,
+    grid: &'a Grid,
+    pi_k1: Vec<Fr>,
+    s_leg: Vec<Fr>,
+    a_tau: Vec<Fr>,
+    b_tau: Vec<Fr>,
+    z_m: Vec<Fr>,
+    z_o: Vec<Fr>,
+    z_p: Vec<Fr>,
+    eps_inv: Fr,
+    /// The scalars of the small parts of `ct_2`: `s`, `b_quo`, `b_rem`, `b_tie`, `b_cross`.
+    small2: [Vec<Fr>; 5],
 }
 
-impl Drop for Ct2Scalars {
+impl Drop for EncState<'_> {
     fn drop(&mut self) {
-        for v in [&mut self.h0, &mut self.h1, &mut self.s, &mut self.b_quo, &mut self.b_rem, &mut self.b_tie, &mut self.b_cross] {
+        for v in [&mut self.pi_k1, &mut self.s_leg, &mut self.a_tau, &mut self.b_tau, &mut self.z_m, &mut self.z_o, &mut self.z_p] {
+            v.zeroize();
+        }
+        self.eps_inv.zeroize();
+        for v in self.small2.iter_mut() {
             v.zeroize();
         }
     }
 }
 
-fn ct2_from<B: Backend>(scalars: &Ct2Scalars, mult: Option<Fr>) -> Ct2<B> {
-    let part = |v: &[Fr]| {
-        let mut v = v.to_vec();
-        if let Some(a) = mult {
-            v.par_iter_mut().for_each(|x| *x *= a);
-        }
-        let pts = B::g2_gen_muls(&v);
-        v.zeroize();
-        pts
-    };
-    Ct2 {
-        h0: part(&scalars.h0),
-        h1: part(&scalars.h1),
-        s: part(&scalars.s),
-        b_quo: part(&scalars.b_quo),
-        b_rem: part(&scalars.b_rem),
-        b_tie: part(&scalars.b_tie),
-        b_cross: part(&scalars.b_cross),
+impl EncState<'_> {
+    /// The row of leg `leg` of the right factors: `Omega^{-1} H^leg` as
+    /// `(h0, h1)` for all `j`.
+    fn h_row(&self, leg: usize) -> (Vec<Fr>, Vec<Fr>) {
+        let (c, grid, omega) = (&self.c, self.grid, self.p.omega);
+        let kl = grid.k_leg(leg) as u64;
+        let u_k = c.ups.pow([kl]);
+        let w_k = (-omega * c.ups).pow([kl]) * self.eps_inv;
+        let is_v = grid.kind(leg) == KIND_V;
+        let o22_inv = c.o22.inverse().unwrap();
+        let o_ratio = c.o12 * o22_inv;
+        let s = self.s_leg[leg];
+        (0..self.p.n_vars() + 1)
+            .into_par_iter()
+            .map(|j| {
+                // Line 7: the tie mask theta_leg.
+                let theta = if is_v {
+                    u_k * (c.eta[2] * self.z_p[j] - c.eta[0] * self.z_m[j])
+                } else {
+                    u_k * (c.eta[0] * self.z_o[j] + c.eta[1] * self.z_p[j])
+                        - w_k * (c.eta[1] * self.z_m[j] + c.eta[2] * self.z_o[j])
+                };
+                let a = s * (c.r[j] + self.a_tau[j]) + theta;
+                let b = s * (self.b_tau[j] - c.y[j]);
+                // Omega^{-1} (a, b) = (a - O12/O22 b, b / O22).
+                (a - o_ratio * b, b * o22_inv)
+            })
+            .unzip()
     }
+}
+
+/// Multiply the scalars by the `G_1` generator and send the points.
+fn emit_g1<B: Backend>(sink: &mut dyn Sink<B>, mut v: Vec<Fr>) -> Result<()> {
+    let pts = B::g1_gen_muls(&v);
+    v.zeroize();
+    sink.g1_chunk(&pts)
+}
+
+fn emit_g2<B: Backend>(sink: &mut dyn Sink<B>, mut v: Vec<Fr>, mult: Option<Fr>) -> Result<()> {
+    if let Some(a) = mult {
+        v.par_iter_mut().for_each(|x| *x *= a);
+    }
+    let pts = B::g2_gen_muls(&v);
+    v.zeroize();
+    sink.g2_chunk(&pts)
+}
+
+/// Send the powers `scale tau^k` for `k < count` (skipping multiples of
+/// `skip` when given), in chunks.
+fn emit_powers<B: Backend>(sink: &mut dyn Sink<B>, tau: Fr, scale: Fr, count: usize, skip: Option<usize>) -> Result<()> {
+    let total = match skip {
+        Some(nu) => count - count.div_ceil(nu),
+        None => count,
+    };
+    sink.g1_begin(total)?;
+    let mut x = scale;
+    let mut buf = Vec::with_capacity(CHUNK);
+    for k in 0..count {
+        if skip.is_none_or(|nu| k % nu != 0) {
+            buf.push(x);
+        }
+        x *= tau;
+        if buf.len() == CHUNK {
+            emit_g1(sink, std::mem::take(&mut buf))?;
+        }
+    }
+    x.zeroize();
+    if !buf.is_empty() {
+        emit_g1(sink, buf)?;
+    }
+    Ok(())
+}
+
+/// Send `ct_2` (with `mult = None`) or `ct_2^alpha` (with `mult = Some(alpha)`).
+fn emit_ct2<B: Backend>(st: &EncState, sink: &mut dyn Sink<B>, mult: Option<Fr>) -> Result<()> {
+    let n1 = st.p.n_vars() + 1;
+    for coord in 0..2 {
+        sink.g2_begin(st.grid.n_legs() * n1)?;
+        for leg in 0..st.grid.n_legs() {
+            let (mut h0, mut h1) = st.h_row(leg);
+            let row = if coord == 0 { std::mem::take(&mut h0) } else { std::mem::take(&mut h1) };
+            h0.zeroize();
+            h1.zeroize();
+            emit_g2(sink, row, mult)?;
+        }
+    }
+    for v in &st.small2 {
+        sink.g2_begin(v.len())?;
+        emit_g2(sink, v.clone(), mult)?;
+    }
+    Ok(())
 }
 
 /// `Enc(pp, m)` (Figure 9). The message may have any length; `H_key`
@@ -211,6 +297,31 @@ pub fn encrypt<B: Backend, S: System + ?Sized, R: RngCore + CryptoRng>(
     m: &[u8],
     rng: &mut R,
 ) -> Ciphertext<B> {
+    let mut sink = VecSink::<B>::default();
+    encrypt_into(pp, m, rng, &mut sink).expect("memory sink does not fail");
+    sink.finish()
+}
+
+/// `Enc` that writes the ciphertext to `w` as it computes it. The bytes
+/// equal [`crate::io::to_bytes`] of the same ciphertext.
+pub fn encrypt_to_writer<B: Backend, S: System + ?Sized, R: RngCore + CryptoRng, W: std::io::Write>(
+    pp: &PublicParams<S>,
+    m: &[u8],
+    rng: &mut R,
+    w: W,
+) -> Result<W> {
+    let mut sink = WriterSink::new(w)?;
+    encrypt_into::<B, _, _>(pp, m, rng, &mut sink)?;
+    sink.into_inner()
+}
+
+/// `Enc` into any [`Sink`].
+pub fn encrypt_into<B: Backend, S: System + ?Sized, R: RngCore + CryptoRng>(
+    pp: &PublicParams<S>,
+    m: &[u8],
+    rng: &mut R,
+    sink: &mut dyn Sink<B>,
+) -> Result<()> {
     let p = &pp.params;
     let (n_vars, n1, n) = (p.n_vars(), p.n_vars() + 1, p.n);
     let grid = &pp.grid;
@@ -273,58 +384,11 @@ pub fn encrypt<B: Backend, S: System + ?Sized, R: RngCore + CryptoRng>(
     let eps_inv = c.eps.inverse().unwrap();
     tr.lap("enc: coins and forms z[x]");
 
-    // Line 8: the factors.
+    // Line 8: A_i(tau), B_i(tau).
     let (a_tau, b_tau) = q.ab_at(pp.sys, c.tau);
     tr.lap("enc: A_i(tau), B_i(tau)");
-    let mut f0 = Vec::with_capacity(p.k1 * n1);
-    let mut f1 = Vec::with_capacity(p.k1 * n1);
-    for k1 in 0..p.k1 {
-        for i in 0..n1 {
-            // (F1, F2) Omega = (F1, F1 O12 + F2 O22).
-            let (x1, x2) = (pi_k1[k1] * c.y[i], pi_k1[k1] * a_tau[i]);
-            f0.push(x1);
-            f1.push(x1 * c.o12 + x2 * c.o22);
-        }
-    }
-    let o22_inv = c.o22.inverse().unwrap();
-    let o_ratio = c.o12 * o22_inv;
-    let mut h0 = vec![Fr::zero(); grid.n_legs() * n1];
-    let mut h1 = vec![Fr::zero(); grid.n_legs() * n1];
-    h0.par_chunks_mut(n1).zip(h1.par_chunks_mut(n1)).enumerate().for_each(|(leg, (h0, h1))| {
-        let kl = grid.k_leg(leg) as u64;
-        let u_k = c.ups.pow([kl]);
-        let w_k = (-omega * c.ups).pow([kl]) * eps_inv;
-        let is_v = grid.kind(leg) == KIND_V;
-        for j in 0..n1 {
-            // Line 7: the tie mask theta_leg.
-            let theta = if is_v {
-                u_k * (c.eta[2] * z_p[j] - c.eta[0] * z_m[j])
-            } else {
-                u_k * (c.eta[0] * z_o[j] + c.eta[1] * z_p[j]) - w_k * (c.eta[1] * z_m[j] + c.eta[2] * z_o[j])
-            };
-            let a = s_leg[leg] * (c.r[j] + a_tau[j]) + theta;
-            let b = s_leg[leg] * (b_tau[j] - c.y[j]);
-            // Omega^{-1} (a, b) = (a - O12/O22 b, b / O22).
-            h0[j] = a - o_ratio * b;
-            h1[j] = b * o22_inv;
-        }
-    });
 
-    // Powers of tau.
-    let tau_pows = |count: usize, scale: Fr| -> Vec<Fr> {
-        let mut v = Vec::with_capacity(count);
-        let mut x = scale;
-        for _ in 0..count {
-            v.push(x);
-            x *= c.tau;
-        }
-        v
-    };
-    let p_quo = tau_pows(p.delta, c.zeta[0]);
-    let p_rem: Vec<Fr> = tau_pows(p.delta2, c.zeta[1]).into_iter().enumerate().filter(|(k, _)| k % p.nu != 0).map(|(_, x)| x).collect();
-    let y_col: Vec<Fr> = c.y.iter().map(|x| *x * c.zeta[2]).collect();
-
-    // ct_2 scalars.
+    // The small parts of ct_2.
     let z_tau = q.z(c.tau);
     let z0_tau = q.z0(c.tau);
     let zeta_inv: Vec<Fr> = c.zeta.iter().map(|z| z.inverse().unwrap()).collect();
@@ -363,41 +427,47 @@ pub fn encrypt<B: Backend, S: System + ?Sized, R: RngCore + CryptoRng>(
             x *= c.ups;
         }
     }
+    let small2 = [s_leg.clone(), b_quo, b_rem, b_tie, b_cross];
+    let st = EncState { c, p, grid, pi_k1, s_leg, a_tau, b_tau, z_m, z_o, z_p, eps_inv, small2 };
     tr.lap("enc: other scalars");
-    let ct2s = Ct2Scalars { h0, h1, s: s_leg.clone(), b_quo, b_rem, b_tie, b_cross };
 
-    // Line 9: multiply by the generators.
-    // One part at a time, so that the scalars of only one part are alive.
-    let g1_part = |mut v: Vec<Fr>| {
-        let pts = B::g1_gen_muls(&v);
-        v.zeroize();
-        pts
-    };
-    let (f0, f1, p_quo, p_rem, y_pts) = (g1_part(f0), g1_part(f1), g1_part(p_quo), g1_part(p_rem), g1_part(y_col));
+    // Line 9: compute and send each part. ct_1 first.
+    sink.seed(&seed)?;
+    let c = &st.c;
+    // Left factors: (F1, F2) Omega = (F1, F1 O12 + F2 O22) with F = pi_k1 (y_i, A_i(tau)).
+    for coord in 0..2 {
+        sink.g1_begin(p.k1 * n1)?;
+        for k1 in 0..p.k1 {
+            let pk = st.pi_k1[k1];
+            let row: Vec<Fr> = (0..n1)
+                .into_par_iter()
+                .map(|i| {
+                    let x1 = pk * c.y[i];
+                    if coord == 0 {
+                        x1
+                    } else {
+                        x1 * c.o12 + pk * st.a_tau[i] * c.o22
+                    }
+                })
+                .collect();
+            emit_g1(sink, row)?;
+        }
+    }
+    emit_powers(sink, c.tau, c.zeta[0], p.delta, None)?;
+    emit_powers(sink, c.tau, c.zeta[1], p.delta2, Some(p.nu))?;
+    sink.g1_begin(n1)?;
+    emit_g1(sink, c.y.iter().map(|x| *x * c.zeta[2]).collect())?;
     tr.lap("enc: G1 multiplications");
-    let ct2 = ct2_from::<B>(&ct2s, None);
-    let ct2_alpha = ct2_from::<B>(&ct2s, Some(c.alpha));
-    drop(ct2s);
+    emit_ct2(&st, sink, None)?;
+    emit_ct2(&st, sink, Some(c.alpha))?;
     tr.lap("enc: G2 multiplications");
 
     // Line 10: the key element and the masked message.
-    let k_alpha = B::gt_gen_mul(c.alpha * c.kappa);
-    let key = h_key(&gt_bytes::<B>(&B::gt_gen_mul(c.kappa)), m.len());
-    let masked = xor(m, &key);
-    drop(c);
-
-    Ciphertext {
-        seed,
-        f0,
-        f1,
-        p_quo,
-        p_rem,
-        y: y_pts,
-        ct2,
-        ct2_alpha,
-        k_alpha,
-        masked,
-    }
+    sink.gt(&B::gt_gen_mul(c.alpha * c.kappa))?;
+    let mut key = h_key(&gt_bytes::<B>(&B::gt_gen_mul(c.kappa)), m.len());
+    sink.masked(&xor(m, &key))?;
+    key.zeroize();
+    Ok(())
 }
 
 /// What `Comb` needs from `ct_1` and the witness (Lines 5 and 6 of `Dec`).
@@ -410,28 +480,30 @@ struct Sums<B: Backend> {
     y_w: B::G1,
 }
 
+/// What `Comb` needs from `ct_2` (or `ct_2^alpha`) and the witness.
+struct Ct2Sums<B: Backend> {
+    /// `H_w^leg`, two coordinates.
+    h_w: Vec<(B::G2, B::G2)>,
+    s: Vec<B::G2>,
+    b_quo: Vec<B::G2>,
+    b_rem: Vec<B::G2>,
+    /// The tie bases, then the cross bases.
+    b_canc: Vec<B::G2>,
+}
+
 /// `Comb(ct_2)` (Figure 10): returns `(Lambda, Psi)`.
-fn comb<B: Backend>(p: &Params, sums: &Sums<B>, ct2: &Ct2<B>, w: &[bool], xi: &[Fr], b_w_scalars: &[Fr]) -> (B::Gt, B::Gt) {
-    let n1 = p.n_vars() + 1;
+fn comb<B: Backend>(p: &Params, sums: &Sums<B>, ct2: &Ct2Sums<B>, xi: &[Fr], b_w_scalars: &[Fr]) -> (B::Gt, B::Gt) {
     let n_cells = xi.len();
     let mut g1s: Vec<B::G1> = Vec::new();
     let mut g2s: Vec<B::G2> = Vec::new();
     // sum_leg e(F_w^leg, H_w^leg).
-    let h_w: Vec<(B::G2, B::G2)> = (0..sums.f_leg.len())
-        .into_par_iter()
-        .map(|leg| {
-            let r = leg * n1..(leg + 1) * n1;
-            (B::g2_select_sum(&ct2.h0[r.clone()], w), B::g2_select_sum(&ct2.h1[r], w))
-        })
-        .collect();
-    for (f, h) in sums.f_leg.iter().zip(&h_w) {
+    for (f, h) in sums.f_leg.iter().zip(&ct2.h_w) {
         g1s.push(f.0);
         g2s.push(h.0);
         g1s.push(f.1);
         g2s.push(h.1);
     }
     // Quotient and remainder terms, with negated G2 sides.
-    let neg = Fr::from(-1i64);
     for j in 0..p.j {
         g1s.push(sums.p_key[j]);
         g2s.push(B::g2_mul(ct2.b_quo[j], -xi[0]));
@@ -447,10 +519,9 @@ fn comb<B: Backend>(p: &Params, sums: &Sums<B>, ct2: &Ct2<B>, w: &[bool], xi: &[
         g2s.push(B::g2_msm(&bases, &sc));
     }
     // Cancellation term.
-    let bases: Vec<B::G2> = ct2.b_tie.iter().chain(&ct2.b_cross).copied().collect();
-    let b_w = B::g2_msm(&bases, b_w_scalars);
+    let neg: Vec<Fr> = b_w_scalars.iter().map(|x| -*x).collect();
     g1s.push(sums.y_w);
-    g2s.push(B::g2_mul(b_w, neg));
+    g2s.push(B::g2_msm(&ct2.b_canc, &neg));
     let lambda = B::pairing_sum(&g1s, &g2s);
     let f1: Vec<B::G1> = sums.f_leg.iter().map(|f| f.0).collect();
     let psi = B::pairing_sum(&f1, &ct2.s);
@@ -474,19 +545,81 @@ pub fn decrypt_with_info<B: Backend, S: System + ?Sized>(
     ct: &Ciphertext<B>,
     w: &[bool],
 ) -> Result<(Vec<u8>, DecInfo)> {
+    check_shape(&pp.params, ct)?;
+    decrypt_from(pp, &mut MemSource::new(ct), w)
+}
+
+/// `Dec` that reads the ciphertext from `r` once, in order. It holds one
+/// row of points at a time, not the whole ciphertext.
+pub fn decrypt_from_reader<B: Backend, S: System + ?Sized, Rd: std::io::Read>(
+    pp: &PublicParams<S>,
+    r: Rd,
+    w: &[bool],
+) -> Result<(Vec<u8>, DecInfo)> {
+    decrypt_from_source::<B, S, Rd>(pp, ReaderSource::new(r)?, w)
+}
+
+/// [`decrypt_from_reader`] with a configured [`ReaderSource`].
+pub fn decrypt_from_source<B: Backend, S: System + ?Sized, Rd: std::io::Read>(
+    pp: &PublicParams<S>,
+    mut src: ReaderSource<Rd>,
+    w: &[bool],
+) -> Result<(Vec<u8>, DecInfo)> {
+    let out = decrypt_from::<B, S>(pp, &mut src, w)?;
+    src.finish()?;
+    Ok(out)
+}
+
+/// Read the parts of one `ct_2` into the sums that `Comb` needs.
+fn read_ct2<B: Backend>(p: &Params, src: &mut dyn Source<B>, w: &[bool]) -> Result<Ct2Sums<B>> {
+    let n1 = p.n_vars() + 1;
+    let legs = p.n_legs();
+    let mut h_w = vec![(B::g2_select_sum(&[], &[]), B::g2_select_sum(&[], &[])); legs];
+    for coord in 0..2 {
+        src.g2_vec(legs * n1, n1, &mut |off, row| {
+            let s = B::g2_select_sum(row, w);
+            if coord == 0 {
+                h_w[off / n1].0 = s;
+            } else {
+                h_w[off / n1].1 = s;
+            }
+        })?;
+    }
+    let mut all = |len: usize| -> Result<Vec<B::G2>> {
+        let mut v = Vec::with_capacity(len);
+        src.g2_vec(len, len.max(1), &mut |_, c| v.extend_from_slice(c))?;
+        Ok(v)
+    };
+    let s = all(legs)?;
+    let b_quo = all(p.n_cells() * p.j)?;
+    let b_rem = all(p.n_cells() * p.j2)?;
+    let mut b_canc = all(3 * (p.n - 1))?;
+    b_canc.extend(all(5 * (2 * p.n - 1))?);
+    Ok(Ct2Sums { h_w, s, b_quo, b_rem, b_canc })
+}
+
+/// `Dec` from any [`Source`].
+pub fn decrypt_from<B: Backend, S: System + ?Sized>(
+    pp: &PublicParams<S>,
+    src: &mut dyn Source<B>,
+    w: &[bool],
+) -> Result<(Vec<u8>, DecInfo)> {
     let p = &pp.params;
     let n1 = p.n_vars() + 1;
     if w.len() != n1 || !w[0] {
         return Err(Error::NotWitness);
     }
-    check_shape(p, ct)?;
     let mut tr = Tracer::new();
     if !pp.sys.is_witness(w) {
         return Err(Error::NotWitness);
     }
     tr.lap("dec: witness check");
     // Line 1: forms and weights.
-    let mat = Matrix::from_seed(&ct.seed, p);
+    let seed = src.seed()?;
+    if seed.len() != p.seed_bytes {
+        return Err(Error::Malformed("seed".into()));
+    }
+    let mat = Matrix::from_seed(&seed, p);
     let z = mat.forms_eval_bool(w);
     let (u, v) = weights(&pp.ext, &z);
     let xi = xi(&pp.grid, &u, &v);
@@ -498,15 +631,21 @@ pub fn decrypt_with_info<B: Backend, S: System + ?Sized>(
     // Lines 3 and 4.
     let wp = pp.qap.witness_polys(pp.sys, w)?;
     let canc = cancellation(&pp.ext, &pp.grid, &xi, &z).ok_or(Error::NotWitness)?;
+    let b_w_scalars: Vec<Fr> = canc.x0.iter().chain(canc.cross.iter()).flat_map(|x| x.iter().copied()).collect();
     tr.lap("dec: quotients, cancellation");
-    // Line 5.
-    let f_k1: Vec<(B::G1, B::G1)> = (0..p.k1)
-        .into_par_iter()
-        .map(|k1| {
-            let r = k1 * n1..(k1 + 1) * n1;
-            (B::g1_select_sum(&ct.f0[r.clone()], w), B::g1_select_sum(&ct.f1[r], w))
-        })
-        .collect();
+    // Line 5: one row of left factors at a time.
+    let zero1 = B::g1_select_sum(&[], &[]);
+    let mut f_k1 = vec![(zero1, zero1); p.k1];
+    for coord in 0..2 {
+        src.g1_vec(p.k1 * n1, n1, &mut |off, row| {
+            let s = B::g1_select_sum(row, w);
+            if coord == 0 {
+                f_k1[off / n1].0 = s;
+            } else {
+                f_k1[off / n1].1 = s;
+            }
+        })?;
+    }
     let f_leg: Vec<(B::G1, B::G1)> = (0..pp.grid.n_legs())
         .into_par_iter()
         .map(|leg| {
@@ -516,31 +655,45 @@ pub fn decrypt_with_info<B: Backend, S: System + ?Sized>(
             (B::g1_msm(&a, &sc), B::g1_msm(&b, &sc))
         })
         .collect();
-    let y_w = B::g1_select_sum(&ct.y, w);
-    // Line 6: chunks of the quotients and the remainder.
-    let chunk = |h: &[Fr], j: usize, len: usize| -> Vec<Fr> {
-        (0..len).map(|k| h.get(j * len + k).copied().unwrap_or_else(Fr::zero)).collect()
-    };
-    let p_key: Vec<B::G1> = (0..p.j).map(|j| B::g1_msm(&ct.p_quo, &chunk(&wp.h_key, j, p.delta))).collect();
-    let p_oth: Vec<B::G1> = (0..p.j).map(|j| B::g1_msm(&ct.p_quo, &chunk(&wp.h_oth, j, p.delta))).collect();
-    let p_rem: Vec<B::G1> = (0..p.j2)
-        .map(|j| {
-            let c = chunk(&wp.r_w, j, p.delta2);
-            let sc: Vec<Fr> = c.iter().enumerate().filter(|(k, _)| k % p.nu != 0).map(|(_, x)| *x).collect();
-            B::g1_msm(&ct.p_rem, &sc)
-        })
-        .collect();
+    // Line 6: the chunks of the quotients pair with the powers, one block at a time.
+    let coef = |h: &[Fr], i: usize| h.get(i).copied().unwrap_or_else(Fr::zero);
+    let add1 = |acc: &mut B::G1, x: B::G1| *acc = B::g1_msm(&[*acc, x], &[Fr::one(), Fr::one()]);
+    let mut p_key = vec![zero1; p.j];
+    let mut p_oth = vec![zero1; p.j];
+    src.g1_vec(p.delta, CHUNK, &mut |off, pts| {
+        for j in 0..p.j {
+            let base = j * p.delta + off;
+            let hk: Vec<Fr> = (0..pts.len()).map(|k| coef(&wp.h_key, base + k)).collect();
+            let ho: Vec<Fr> = (0..pts.len()).map(|k| coef(&wp.h_oth, base + k)).collect();
+            add1(&mut p_key[j], B::g1_msm(pts, &hk));
+            add1(&mut p_oth[j], B::g1_msm(pts, &ho));
+        }
+    })?;
+    // The remainder powers skip the multiples of nu: index i holds k = i + 1 + i / (nu - 1).
+    let n_rem = p.delta2 - p.delta2.div_ceil(p.nu);
+    let mut p_rem = vec![zero1; p.j2];
+    src.g1_vec(n_rem, CHUNK, &mut |off, pts| {
+        for j in 0..p.j2 {
+            let sc: Vec<Fr> = (off..off + pts.len()).map(|i| coef(&wp.r_w, j * p.delta2 + i + 1 + i / (p.nu - 1))).collect();
+            add1(&mut p_rem[j], B::g1_msm(pts, &sc));
+        }
+    })?;
+    let mut y_w = zero1;
+    src.g1_vec(n1, n1, &mut |_, pts| y_w = B::g1_select_sum(pts, w))?;
     tr.lap("dec: G1 sums and MSMs");
     let sums = Sums::<B> { f_leg, p_key, p_oth, p_rem, y_w };
-    let b_w_scalars: Vec<Fr> = canc.x0.iter().chain(canc.cross.iter()).flat_map(|x| x.iter().copied()).collect();
     // Line 7.
-    let (lambda, psi) = comb(p, &sums, &ct.ct2, w, &xi, &b_w_scalars);
-    let (lambda_a, psi_a) = comb(p, &sums, &ct.ct2_alpha, w, &xi, &b_w_scalars);
-    tr.lap("dec: Comb (pairings)");
+    let c2 = read_ct2(p, src, w)?;
+    let c2a = read_ct2(p, src, w)?;
+    let k_alpha = src.gt()?;
+    let masked = src.masked()?;
+    let (lambda, psi) = comb(p, &sums, &c2, &xi, &b_w_scalars);
+    let (lambda_a, psi_a) = comb(p, &sums, &c2a, &xi, &b_w_scalars);
+    tr.lap("dec: ct2 sums and Comb");
     // Line 8.
     let weight = w[1..].iter().filter(|b| **b).count();
     let c_w = center(p.n_vars(), p.g, weight);
-    let lp = B::gt_sub(&B::gt_sub(&lambda_a, &B::gt_mul(&ct.k_alpha, xi[0])), &B::gt_mul(&psi_a, fr_from_i128(c_w)));
+    let lp = B::gt_sub(&B::gt_sub(&lambda_a, &B::gt_mul(&k_alpha, xi[0])), &B::gt_mul(&psi_a, fr_from_i128(c_w)));
     // Line 9.
     let expected = p.g as f64 * ((p.n_vars() as f64 + 4.0) / 48.0).sqrt() + 1.5;
     let bound = search_cap(p);
@@ -554,8 +707,8 @@ pub fn decrypt_with_info<B: Backend, S: System + ?Sized>(
     let r_w = B::gt_mul(&psi, fr_from_i128(c_w + t));
     let k = B::gt_mul(&B::gt_sub(&lambda, &r_w), xi[0].inverse().unwrap());
     // Line 12.
-    let key = h_key(&gt_bytes::<B>(&k), ct.masked.len());
-    Ok((xor(&ct.masked, &key), DecInfo { t, search: stats }))
+    let key = h_key(&gt_bytes::<B>(&k), masked.len());
+    Ok((xor(&masked, &key), DecInfo { t, search: stats }))
 }
 
 /// The largest `|t|` that `Dec` searches: `min(B, 10 g sqrt(N + 4))`.

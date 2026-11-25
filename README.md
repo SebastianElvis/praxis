@@ -27,8 +27,10 @@ Warning: this code is a research prototype. No one has audited it.
 | `search` | Sec. 5.2 | Baby-step giant-step on sign classes with 64-bit fingerprints and a trace recurrence. |
 | `backend` | Sec. 3.2 | `Bn254Backend` (arkworks) and `Clear` (scalars only, for tests). |
 | `kdf` | Sec. 3.3 | `H_seed` and `H_key` on SHAKE256 with domain tags. |
-| `ct` | — | Fixed-base scalar multiplication with a uniform schedule and complete formulas. |
+| `ct` | — | Constant-time fixed-base scalar multiplication: masked table selection, complete formulas, constant-time normalization. |
+| `ctfield` | — | Constant-time BN254 `F_p` and `F_p2` Montgomery arithmetic and scalar decoding. |
 | `io` | — | Ciphertext format and a parser that rejects malformed input. |
+| `stream` | Sec. 6.3 | Streamed `Enc` (writes each part as it computes it) and streamed `Dec` (reads each part once). |
 
 ## Use
 
@@ -38,6 +40,10 @@ use praxis::{setup, encrypt, decrypt, Bn254Backend, Preset};
 let pp = setup(&system, &Preset::lambda100())?;          // system: impl praxis_bqs::System
 let ct = encrypt::<Bn254Backend, _, _>(&pp, b"msg", &mut rng);
 let msg = decrypt(&pp, &ct, &witness)?;                  // witness: Vec<bool>, w[0] = true
+
+// Streamed: neither side holds the whole ciphertext.
+let file = encrypt_to_writer::<Bn254Backend, _, _, _>(&pp, b"msg", &mut rng, BufWriter::new(File::create(path)?))?;
+let (msg, _) = decrypt_from_reader::<Bn254Backend, _, _>(&pp, BufReader::new(File::open(path)?), &witness)?;
 ```
 
 ## Tests and benchmarks
@@ -66,14 +72,18 @@ PRAXIS_TRACE=1 cargo run --release -p praxis-groth16 --example encrypt_to_groth1
 
 | Quantity | This encoding | Paper (Section 6.1, SP1 key) |
 |---|---|---|
-| Unknowns N | 1,788,160 | 391,693 |
-| Constraints n_c | 10,377 | 1,694 |
-| F_max | 98 | 2,047 |
-| Nonzero coefficients | about 2^26.7 | about 2^30 |
+| Unknowns N | 712,447 | 391,693 |
+| Constraints n_c | 2,825 | 1,694 |
+| F_max | 768 | 2,047 |
+| Nonzero coefficients | about 2^28.7 | about 2^30 |
 
-At `toy()` parameters the example encrypts in 42 s and decrypts in 7.5 s.
-At `lambda100()` parameters this encoding needs about 95 GB of memory for `Enc`,
-because N is 4.6 times the paper's. The paper does not give its encoding.
+The paper does not give its encoding. This encoding tracks `F_p12` values
+modulo `F_p6*` (which the final exponentiation removes), folds the `G_2`
+subgroup check into the Miller loop, and shares one exactness check among
+groups of relations. It is 1.8 times the paper's N.
+
+At `toy()` parameters the example encrypts in 21 s and decrypts in 149 s
+(streamed, with `G_2` subgroup checks on read).
 
 ## Differences from the paper
 
@@ -81,7 +91,7 @@ because N is 4.6 times the paper's. The paper does not give its encoding.
 - The ciphertext uses standard point compression (32 bytes in G1, 64 in G2), not Koshelev's batch compression.
 - `Dec` caps the search at `min(B, 10 g sqrt(N+4))`. An honest `t` exceeds the cap with probability below `2 exp(-800)`.
 - The search uses the trace recurrence over F_p6 for the names. Each step costs one F_p6 multiplication. The paper's recurrence costs 6 F_p multiplications.
-- `Enc` holds the whole ciphertext in memory. `io::write_file` writes it after `Enc` ends. The paper's `Enc` streams each element to disk.
+- The streamed reader checks that every `G_2` point is in the prime-order subgroup (about 73 us per point). `ReaderSource::without_subgroup_checks` skips this check. Use it only when the decryptor keeps its output secret.
 
 ## Measured costs
 
@@ -96,7 +106,25 @@ fast scalar multiplication (`--ct` off).
 | Encryption | 112 s wall (58 s G1, 48 s G2) | 2^34.2 field multiplications |
 | Decryption | 102 s wall (87 s search) | 2^33.0 field multiplications in expectation |
 | Search steps | 3.96e8 baby, 1.07e9 giant | about 2^28.7 baby, 2^29.4 steps in expectation |
-| Peak memory | 43.6 GB | Enc tables 12.35 GB, Dec search table 5.28 GB |
+| Peak memory | 43.6 GB in memory; 17.5 GB streamed | Enc tables 12.35 GB, Dec search table 5.28 GB |
 
-The uniform-schedule (`--ct`) mode makes G1 multiplications about 8 times
-slower and G2 multiplications about 10 times slower.
+Streamed (`--stream`), the same system encrypts to a file in 115 s. Decryption
+from the file takes 650 s, of which 488 s reads `ct_2` with `G_2` subgroup checks.
+
+The constant-time mode (`--ct`, the library default) makes G1 multiplications
+about 3.9 times slower and G2 multiplications about 6.4 times slower
+(measured on N = 20,000). At 4,096 scalars per class, one G1 multiplication
+takes 15.50 to 15.52 us for the scalars 0, 1, -1, and random scalars
+(test `ct::tests::timing_does_not_depend_on_scalar`).
+
+### Groth16 statement at `lambda100()`
+
+The `encrypt_to_groth16` example at `lambda100()` (system padded to n_c = 2,827
+so that J' = 11 divides it), streamed:
+
+| Quantity | Value |
+|---|---|
+| Ciphertext | 15.4 GB |
+| Encryption | 197 s |
+| Decryption | 991 s (822 s reads `ct_2` with subgroup checks, 39 s search) |
+| Peak memory | 21.1 GB |

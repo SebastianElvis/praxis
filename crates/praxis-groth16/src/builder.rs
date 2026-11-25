@@ -2,19 +2,18 @@
 //!
 //! An `F_p` relation is `R(X) = sum g X_a X_b + sum g X_a + g_0 = 0 (mod p)`.
 //! Each unknown `X_a` is an `F_p` variable (254 bits) or one bit.
-//! The builder turns each relation into two `F_q` constraints:
 //!
 //! 1. The integer `S` replaces each constant `g 2^e` by its representative
 //!    in `[0, p)`. Then `S = R (mod p)` and `0 <= S <= S_max`. The prover
-//!    gives `k = S / p` in `K` bits. The first constraint reads
-//!    `E = S - k p = 0 (mod q)`.
-//! 2. The second constraint reads `E = 0 (mod m)` with `m = 2^mu`. It
-//!    replaces each constant by its residue modulo `m` and adds `j m` with
-//!    `j` in `J` bits. All its terms are small, so it is an exact integer
-//!    equation.
+//!    gives `k = S / p` in `K` bits. One constraint per relation reads
+//!    `E = S - k p = 0 (mod q)`. Then `E = l q` with `|l| <= Lambda`.
+//! 2. One constraint per group of relations reads
+//!    `sum_i 2^(s_i) E_i = 0 (mod M)`, `M = 2^mu`. It replaces each constant
+//!    by its residue modulo `M` and adds `j M` with `j` in `J` bits. All its
+//!    terms are small, so it is an exact integer equation. The shifts make
+//!    `sum_i 2^(s_i) l_i = 0` force every `l_i = 0`.
 //!
-//! The builder asserts `|E| < q m / 2`. Then both constraints give `E = 0`,
-//! so `R = 0 (mod p)`. See `DESIGN.md`.
+//! The builder asserts every bound. See `DESIGN.md`.
 
 use crate::consts::*;
 use ark_bn254::{Fq, Fr};
@@ -22,7 +21,7 @@ use ark_ff::{AdditiveGroup, BigInt, BigInteger, PrimeField, Zero};
 use num_bigint::BigUint;
 use praxis_bqs::{Constraint, LinComb, Product, Shape, System};
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 /// An unknown of a relation: an `F_p` variable (by id) or one bit (by BQS index).
@@ -131,9 +130,20 @@ pub struct Rel {
     /// Bits of `k`: indices `k_start .. k_start + k_len`.
     pub k_start: u32,
     pub k_len: u32,
-    /// `m = 2^mu`.
+    /// `Lambda`: the bound `|E| <= Lambda q + (q - 1)`, so `|E / q| <= Lambda`
+    /// when `q` divides `E`. If `Lambda = 0`, the mod-q constraint alone gives `E = 0`.
+    pub lam: u128,
+    /// `em`: the sum of all term bounds, without the factor of the coefficient.
+    /// A residue-side sum is at most `em (M - 1)`.
+    pub em: u128,
+}
+
+/// A group of relations that share one exact constraint modulo `M = 2^mu`.
+/// Relation `i` enters with the weight `2^shift`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub rels: Vec<(u32, u32)>,
     pub mu: u32,
-    /// Bits of `j`: indices `j_start .. j_start + j_len`.
     pub j_start: u32,
     pub j_len: u32,
 }
@@ -166,12 +176,34 @@ fn bits_of(x: &BigUint) -> u32 {
     x.bits() as u32
 }
 
-/// `(-(2^t p)) mod 2^mu`, the coefficient of carry bit `k_t` modulo `m`.
-fn kappa(t: u32, mu: u32) -> u64 {
-    let mask = (1u128 << mu) - 1;
-    let p0 = tables().p.0[0] as u128;
-    let v = (p0 << t) & mask;
-    (((1u128 << mu) - v) & mask) as u64
+/// `(v mod 2^keep) * 2^shift` for `v < 2^256`. The caller ensures `keep + shift <= 256`.
+#[inline]
+fn mask_shift(v: &BigInt<4>, keep: u32, shift: u32) -> BigInt<4> {
+    let mut m = [0u64; 4];
+    for (i, mi) in m.iter_mut().enumerate() {
+        let lo = 64 * i as u32;
+        *mi = if keep >= lo + 64 {
+            v.0[i]
+        } else if keep <= lo {
+            0
+        } else {
+            v.0[i] & ((1u64 << (keep - lo)) - 1)
+        };
+    }
+    let (ls, bs) = ((shift / 64) as usize, shift % 64);
+    let mut o = [0u64; 4];
+    for i in (0..4).rev() {
+        if i < ls {
+            continue;
+        }
+        let src = i - ls;
+        let mut x = m[src] << bs;
+        if bs > 0 && src > 0 {
+            x |= m[src - 1] >> (64 - bs);
+        }
+        o[i] = x;
+    }
+    BigInt(o)
 }
 
 /// The integer value of a set of carry bits.
@@ -201,7 +233,37 @@ fn add_into(acc: &mut [u64], v: &[u64]) {
     assert_eq!(carry, 0, "accumulator overflow");
 }
 
-/// The BQS: all relations, raw constraints, and the bit layout.
+fn limbs_to_big(s: &[u64]) -> BigUint {
+    BigUint::new(s.iter().flat_map(|&x| [x as u32, (x >> 32) as u32]).collect())
+}
+
+/// Shifts, `mu` and `J` of a group, or `None` if the bounds fail.
+/// Members are `(Lambda, em)` of each relation.
+fn group_params(members: &[(u128, u128)]) -> Option<(Vec<u32>, u32, u32)> {
+    let mut shifts = Vec::new();
+    let mut s = 0u32;
+    let mut pmax = BigUint::zero();
+    let mut em = BigUint::zero();
+    for &(lam, e) in members {
+        shifts.push(s);
+        pmax += BigUint::from(lam) << s;
+        em += e;
+        s += bits_of(&BigUint::from(lam));
+    }
+    // 2^mu > 2 P_max.
+    let mu = bits_of(&(&pmax << 1u32)).max(1);
+    let m = BigUint::from(1u32) << mu;
+    let gmax = &em * (&m - 1u32);
+    let j_len = bits_of(&(&gmax >> mu)).max(1);
+    let jm = ((BigUint::from(1u32) << j_len) - 1u32) * &m;
+    let q = q_big();
+    (gmax < q && jm < q && gmax.bits() < 500).then_some((shifts, mu, j_len))
+}
+
+/// The BQS: all relations, groups, raw constraints, and the bit layout.
+///
+/// Constraint order: one mod-q constraint per relation, then one mod-M
+/// constraint per group, then the raw constraints.
 #[derive(Clone, Debug)]
 pub struct Circuit {
     /// Number of unknown bits `N`. Bit indices are `1..=N`; index 0 is `w_0 = 1`.
@@ -209,7 +271,8 @@ pub struct Circuit {
     /// First bit index of each `F_p` variable.
     pub fp_start: Vec<u32>,
     pub rels: Vec<Rel>,
-    /// Constraints that are not `F_p` relations (for example `b_1 b_2 = 0`).
+    pub groups: Vec<Group>,
+    /// Constraints that are not `F_p` relations.
     pub raw: Vec<Constraint>,
     pub max_products: usize,
 }
@@ -240,6 +303,11 @@ impl Circuit {
             }
             Atom::Bit(b) => vec![(b, 1, 0)],
         }
+    }
+
+    fn limb_comb(start: u32, len: u32) -> LinComb {
+        let t = tables();
+        LinComb((0..len).map(|i| (start + i, t.pow2_fr[i as usize])).collect())
     }
 
     /// Call `f(index, v)` for each bit of `atom`, with `v = [g 2^(shift+s)] mod p`.
@@ -275,77 +343,103 @@ impl Circuit {
         }
     }
 
-    /// The BQS constraint of relation `r`: modulo `q` if `modq`, else modulo `m`.
-    pub fn rel_constraint(&self, r: &Rel, modq: bool) -> Constraint {
+    /// The mod-q constraint of relation `r`: `E = S - k p = 0` in `F_q`.
+    pub fn rel_constraint(&self, r: &Rel) -> Constraint {
         let t = tables();
-        let mask = (1u64 << r.mu) - 1;
         let mut products = Vec::new();
         for (left, rights) in &r.prods {
             for (start, len, shift) in self.limbs(*left) {
-                let a = LinComb((0..len).map(|i| (start + i, t.pow2_fr[i as usize])).collect());
                 let mut b = LinComb(Vec::new());
                 for &(ra, g) in rights {
-                    if modq {
-                        self.stream_fr(ra, g, shift, |idx, c| b.push(idx, c));
-                    } else {
-                        self.stream(ra, g, shift, |idx, v| {
-                            let m = v.0[0] & mask;
-                            if m != 0 {
-                                b.push(idx, Fr::from(m));
-                            }
-                        });
-                    }
+                    self.stream_fr(ra, g, shift, |idx, c| b.push(idx, c));
                 }
-                products.push(Product { a, b });
+                products.push(Product { a: Self::limb_comb(start, len), b });
             }
         }
         if products.is_empty() {
             products.push(Product::default());
         }
-        // c(w) = -(linear terms) - constant + carry terms.
+        // c(w) = -(linear terms) - constant + k p.
         let mut c = LinComb(Vec::new());
         for &(atom, g) in &r.lin {
-            if modq {
-                self.stream_fr(atom, g, 0, |idx, v| c.push(idx, -v));
-            } else {
-                self.stream(atom, g, 0, |idx, v| {
-                    let m = v.0[0] & mask;
-                    if m != 0 {
-                        c.push(idx, -Fr::from(m));
-                    }
-                });
-            }
+            self.stream_fr(atom, g, 0, |idx, v| c.push(idx, -v));
         }
-        let cv = r.c.into_bigint();
-        if modq {
-            if !r.c.is_zero() {
-                c.push(0, -fr_of_int(&cv));
-            }
-            for i in 0..r.k_len {
-                c.push(r.k_start + i, t.pow2_fr[i as usize] * t.p_mod_q);
-            }
-        } else {
-            if cv.0[0] & mask != 0 {
-                c.push(0, -Fr::from(cv.0[0] & mask));
-            }
-            for i in 0..r.k_len {
-                let kp = kappa(i, r.mu);
-                if kp != 0 {
-                    c.push(r.k_start + i, -Fr::from(kp));
-                }
-            }
-            for u in 0..r.j_len {
-                c.push(r.j_start + u, t.pow2_fr[(u + r.mu) as usize]);
-            }
+        if !r.c.is_zero() {
+            c.push(0, -fr_of_int(&r.c.into_bigint()));
+        }
+        for i in 0..r.k_len {
+            c.push(r.k_start + i, t.pow2_fr[i as usize] * t.p_mod_q);
         }
         Constraint { products, c }
     }
 
-    /// The integers `S` and `S mod m` (before carries) of relation `r` at `w`.
-    fn rel_sums(&self, r: &Rel, w: &[bool]) -> (BigUint, u128) {
-        let mask = (1u64 << r.mu) - 1;
-        let mut s = [0u64; 7];
-        let mut em: u128 = 0;
+    /// `kappa = (-2^(shift + t) p) mod 2^mu`, the weight of carry bit `k_t`.
+    fn kappa(shift: u32, t: u32, mu: u32) -> BigUint {
+        let m = BigUint::from(1u32) << mu;
+        let v = (p_big() << (shift + t)) % &m;
+        (&m - v) % &m
+    }
+
+    /// The mod-M constraint of a group: `sum_i 2^(s_i) E_i = 0 (mod M)`,
+    /// written with residues modulo `M` and the carry `j`.
+    pub fn group_constraint(&self, g: &Group) -> Constraint {
+        let t = tables();
+        let mut products: Vec<Product> = Vec::new();
+        let mut index: HashMap<(Atom, usize), usize> = HashMap::new();
+        let mut c = LinComb(Vec::new());
+        for &(ri, s) in &g.rels {
+            let r = &self.rels[ri as usize];
+            let keep = g.mu - s;
+            let fr = |v: &BigInt<4>| Fr::from_bigint(mask_shift(v, keep, s)).expect("below M < q");
+            for (left, rights) in &r.prods {
+                for (li, (start, len, shift)) in self.limbs(*left).into_iter().enumerate() {
+                    let pi = *index.entry((*left, li)).or_insert_with(|| {
+                        products.push(Product { a: Self::limb_comb(start, len), b: LinComb(Vec::new()) });
+                        products.len() - 1
+                    });
+                    let b = &mut products[pi].b;
+                    for &(ra, gg) in rights {
+                        self.stream(ra, gg, shift, |idx, v| {
+                            let x = fr(v);
+                            if !x.is_zero() {
+                                b.push(idx, x);
+                            }
+                        });
+                    }
+                }
+            }
+            for &(atom, gg) in &r.lin {
+                self.stream(atom, gg, 0, |idx, v| {
+                    let x = fr(v);
+                    if !x.is_zero() {
+                        c.push(idx, -x);
+                    }
+                });
+            }
+            let x = fr(&r.c.into_bigint());
+            if !x.is_zero() {
+                c.push(0, -x);
+            }
+            for i in 0..r.k_len {
+                let kp = Self::kappa(s, i, g.mu);
+                if !kp.is_zero() {
+                    c.push(r.k_start + i, -Fr::from(kp));
+                }
+            }
+        }
+        for u in 0..g.j_len {
+            c.push(g.j_start + u, t.pow2_fr[(u + g.mu) as usize]);
+        }
+        if products.is_empty() {
+            products.push(Product::default());
+        }
+        Constraint { products, c }
+    }
+
+    /// The integer `sum_terms f(coefficient) * term` of relation `r` at `w`
+    /// (carries excluded).
+    fn rel_integer(&self, r: &Rel, w: &[bool], f: impl Fn(&BigInt<4>) -> BigInt<4>) -> BigUint {
+        let mut s = [0u64; 8];
         for (left, rights) in &r.prods {
             for (start, len, shift) in self.limbs(*left) {
                 let mut a = 0u64;
@@ -358,16 +452,13 @@ impl Circuit {
                     continue;
                 }
                 let mut bs = [0u64; 5];
-                let mut bm: u128 = 0;
                 for &(ra, g) in rights {
                     self.stream(ra, g, shift, |idx, v| {
                         if w[idx as usize] {
-                            add_into(&mut bs, &v.0);
-                            bm += (v.0[0] & mask) as u128;
+                            add_into(&mut bs, &f(v).0);
                         }
                     });
                 }
-                // s += a * bs
                 let mut prod = [0u64; 6];
                 let mut carry = 0u128;
                 for i in 0..5 {
@@ -377,56 +468,64 @@ impl Circuit {
                 }
                 prod[5] = carry as u64;
                 add_into(&mut s, &prod);
-                em = em.checked_add((a as u128).checked_mul(bm).unwrap()).unwrap();
             }
         }
         for &(atom, g) in &r.lin {
             self.stream(atom, g, 0, |idx, v| {
                 if w[idx as usize] {
-                    add_into(&mut s, &v.0);
-                    em += (v.0[0] & mask) as u128;
+                    add_into(&mut s, &f(v).0);
                 }
             });
         }
-        let cv = r.c.into_bigint();
-        add_into(&mut s, &cv.0);
-        em += (cv.0[0] & mask) as u128;
-        let digits: Vec<u32> = s.iter().flat_map(|&x| [x as u32, (x >> 32) as u32]).collect();
-        (BigUint::new(digits), em)
+        add_into(&mut s, &f(&r.c.into_bigint()).0);
+        limbs_to_big(&s)
     }
 
-    /// Carries `(k, j)` of relation `r` at `w`, and whether `S = k p` and
-    /// `E'' = j m` hold exactly. Wrong values give the nearest carries.
-    pub fn rel_carries(&self, r: &Rel, w: &[bool]) -> (BigUint, BigUint, bool) {
+    /// The carry `k` of relation `r` at `w`, and whether `S = k p` exactly.
+    /// Wrong values give the nearest carry.
+    pub fn rel_carry(&self, r: &Rel, w: &[bool]) -> (BigUint, bool) {
         let p = p_big();
-        let (s, em0) = self.rel_sums(r, w);
+        let s = self.rel_integer(r, w, |v| *v);
         let kmax = (BigUint::from(1u32) << r.k_len) - 1u32;
         let k = (&s / &p).min(kmax);
-        let exact_s = &k * &p == s;
-        let mut em = em0;
-        for i in 0..r.k_len {
-            if k.bit(i as u64) {
-                em += kappa(i, r.mu) as u128;
-            }
-        }
-        let jmax = (1u128 << r.j_len) - 1;
-        let j = (em >> r.mu).min(jmax);
-        let exact_m = j << r.mu == em;
-        (k, BigUint::from(j), exact_s && exact_m)
+        let exact = &k * &p == s;
+        (k, exact)
     }
 
-    /// Write the carries of every relation into `w`. Return whether every
-    /// relation holds exactly.
+    /// The carry `j` of group `g` at `w` (the `k` bits must be set), and
+    /// whether the group sum is exactly `j M`.
+    pub fn group_carry(&self, g: &Group, w: &[bool]) -> (BigUint, bool) {
+        let mut total = BigUint::zero();
+        for &(ri, s) in &g.rels {
+            let r = &self.rels[ri as usize];
+            total += self.rel_integer(r, w, |v| mask_shift(v, g.mu - s, s));
+            for i in 0..r.k_len {
+                if w[(r.k_start + i) as usize] {
+                    total += Self::kappa(s, i, g.mu);
+                }
+            }
+        }
+        let jmax = (BigUint::from(1u32) << g.j_len) - 1u32;
+        let j = (&total >> g.mu).min(jmax);
+        let exact = (&j << g.mu) == total;
+        (j, exact)
+    }
+
+    /// Write all carries into `w`. Return whether every constraint holds exactly.
     pub fn fill_carries(&self, w: &mut [bool]) -> bool {
-        let res: Vec<(BigUint, BigUint, bool)> = self.rels.par_iter().map(|r| self.rel_carries(r, w)).collect();
+        let ks: Vec<(BigUint, bool)> = self.rels.par_iter().map(|r| self.rel_carry(r, w)).collect();
         let mut ok = true;
-        for (r, (k, j, e)) in self.rels.iter().zip(res) {
+        for (r, (k, e)) in self.rels.iter().zip(ks) {
             ok &= e;
             for i in 0..r.k_len {
                 w[(r.k_start + i) as usize] = k.bit(i as u64);
             }
-            for u in 0..r.j_len {
-                w[(r.j_start + u) as usize] = j.bit(u as u64);
+        }
+        let js: Vec<(BigUint, bool)> = self.groups.par_iter().map(|g| self.group_carry(g, w)).collect();
+        for (g, (j, e)) in self.groups.iter().zip(js) {
+            ok &= e;
+            for u in 0..g.j_len {
+                w[(g.j_start + u) as usize] = j.bit(u as u64);
             }
         }
         ok
@@ -463,6 +562,19 @@ impl Circuit {
         r.prods.iter().map(|(l, _)| self.limbs(*l).len()).sum::<usize>().max(1)
     }
 
+    /// Number of products of group `g` (shared left limbs merge).
+    pub fn group_products(&self, g: &Group) -> usize {
+        let mut keys = std::collections::HashSet::new();
+        for &(ri, _) in &g.rels {
+            for (l, _) in &self.rels[ri as usize].prods {
+                for li in 0..self.limbs(*l).len() {
+                    keys.insert((*l, li));
+                }
+            }
+        }
+        keys.len().max(1)
+    }
+
     /// Count nonzero coefficients of all constraints (exact, slow).
     pub fn count_nonzeros(&self) -> u64 {
         let n = self.shape().n_constraints;
@@ -479,14 +591,20 @@ impl Circuit {
 
 impl System for Circuit {
     fn shape(&self) -> Shape {
-        Shape { n_vars: self.n_bits as usize, n_constraints: 2 * self.rels.len() + self.raw.len(), max_products: self.max_products }
+        Shape {
+            n_vars: self.n_bits as usize,
+            n_constraints: self.rels.len() + self.groups.len() + self.raw.len(),
+            max_products: self.max_products,
+        }
     }
     fn constraint(&self, t: usize) -> Constraint {
-        let nr = self.rels.len();
-        if t < 2 * nr {
-            self.rel_constraint(&self.rels[t / 2], t.is_multiple_of(2))
-        } else if t - 2 * nr < self.raw.len() {
-            self.raw[t - 2 * nr].clone()
+        let (nr, ng) = (self.rels.len(), self.groups.len());
+        if t < nr {
+            self.rel_constraint(&self.rels[t])
+        } else if t < nr + ng {
+            self.group_constraint(&self.groups[t - nr])
+        } else if t - nr - ng < self.raw.len() {
+            self.raw[t - nr - ng].clone()
         } else {
             Constraint::padding()
         }
@@ -501,6 +619,9 @@ pub struct Builder {
     pub vals: Vec<Fq>,
     pub bitvals: Vec<bool>,
     pub rels: Vec<Rel>,
+    pub groups: Vec<Group>,
+    /// Relations of the open group.
+    open: Vec<u32>,
     pub raw: Vec<Constraint>,
     /// Indices of relations that the builder values do not satisfy.
     pub bad: Vec<usize>,
@@ -514,7 +635,17 @@ impl Default for Builder {
 
 impl Builder {
     pub fn new() -> Self {
-        Self { n_bits: 0, fp_start: Vec::new(), vals: Vec::new(), bitvals: vec![true], rels: Vec::new(), raw: Vec::new(), bad: Vec::new() }
+        Self {
+            n_bits: 0,
+            fp_start: Vec::new(),
+            vals: Vec::new(),
+            bitvals: vec![true],
+            rels: Vec::new(),
+            groups: Vec::new(),
+            open: Vec::new(),
+            raw: Vec::new(),
+            bad: Vec::new(),
+        }
     }
 
     fn alloc_bits(&mut self, n: u32) -> u32 {
@@ -559,7 +690,23 @@ impl Builder {
         v.iter().map(|&x| self.fp(x)).collect()
     }
 
-    /// Enforce `q = 0 (mod p)`. Allocate its carries and assert its bounds.
+    fn members(&self, idx: &[u32]) -> Vec<(u128, u128)> {
+        idx.iter().map(|&i| (self.rels[i as usize].lam, self.rels[i as usize].em)).collect()
+    }
+
+    /// Close the open group: allocate its carry `j`.
+    pub fn flush(&mut self) {
+        if self.open.is_empty() {
+            return;
+        }
+        let (shifts, mu, j_len) = group_params(&self.members(&self.open)).expect("group bounds");
+        let j_start = self.alloc_bits(j_len);
+        let rels = self.open.iter().copied().zip(shifts).collect();
+        self.groups.push(Group { rels, mu, j_start, j_len });
+        self.open.clear();
+    }
+
+    /// Enforce `q = 0 (mod p)`. Allocate its carry and assert its bounds.
     pub fn enforce(&mut self, q: QExpr) {
         // Check the builder values (useful to catch gadget bugs).
         let mut res = q.c;
@@ -605,8 +752,8 @@ impl Builder {
         let qq = q_big();
         let pm1 = &p - 1u32;
         let mut smax = BigUint::zero();
-        // `em_mult (m - 1)` bounds the residue-side sum.
-        let mut em_mult = BigUint::zero();
+        // `em (M - 1)` bounds a residue-side sum.
+        let mut em = BigUint::zero();
         for (left, rights) in &prods {
             let rb: u64 = rights.iter().map(|(r, _)| nb(r)).sum();
             let lens: Vec<u64> = match left {
@@ -616,42 +763,42 @@ impl Builder {
             for len in lens {
                 let amax = (BigUint::from(1u32) << len) - 1u32;
                 smax += &amax * rb * &pm1;
-                em_mult += &amax * rb;
+                em += &amax * rb;
             }
         }
         for (a, _) in &lin {
             smax += nb(a) * &pm1;
-            em_mult += nb(a);
+            em += nb(a);
         }
         smax += &pm1;
-        em_mult += 1u32;
+        em += 1u32;
         let k_len = bits_of(&(&smax / &p)).max(1);
         assert!(k_len < 64, "carry k too long");
+        em += k_len;
         let kp_max = ((BigUint::from(1u32) << k_len) - 1u32) * &p;
+        // |E| <= E_abs, so a multiple E = l q has |l| <= floor(E_abs / q).
         let e_abs = smax.clone().max(kp_max);
-        // Smallest mu with q 2^mu > 2 |E|.
-        let mut mu = 1u32;
-        while (&qq << mu) <= (&e_abs << 1) {
-            mu += 1;
-        }
-        assert!(mu <= 63, "modulus m too large");
-        assert!((&qq << mu) > (&e_abs << 1), "CRT bound |E| < q m / 2");
-        em_mult += k_len;
-        let m = BigUint::from(1u32) << mu;
-        let emmax = &em_mult * (&m - 1u32);
-        let j_len = bits_of(&(&emmax >> mu)).max(1);
-        let jm_max = ((BigUint::from(1u32) << j_len) - 1u32) * &m;
-        assert!(emmax < qq && jm_max < qq, "mod-m equation must be exact over the integers");
-        assert!(emmax.bits() < 127, "u128 accumulator bound");
-        assert!(smax.bits() < 448, "accumulator bound");
+        let lam = &e_abs / &qq;
+        assert!(lam.bits() < 120 && em.bits() < 120, "bound too large");
+        assert!(smax.bits() < 500, "accumulator bound");
+        let lam = u128::try_from(lam).unwrap();
+        let em = u128::try_from(em).unwrap();
 
         let k_start = self.alloc_bits(k_len);
-        let j_start = self.alloc_bits(j_len);
-        self.rels.push(Rel { prods, lin, c: q.c, k_start, k_len, mu, j_start, j_len });
+        let idx = self.rels.len() as u32;
+        self.rels.push(Rel { prods, lin, c: q.c, k_start, k_len, lam, em });
+        if lam > 0 {
+            let mut cand = self.open.clone();
+            cand.push(idx);
+            if group_params(&self.members(&cand)).is_none() {
+                self.flush();
+            }
+            assert!(group_params(&self.members(&[idx])).is_some(), "relation too large for one group");
+            self.open.push(idx);
+        }
     }
 
-    /// Enforce `x y = z` in `alg`. The atoms of `x` are left factors, so pass
-    /// the factor with fewer atoms as `x`.
+    /// Enforce `x y = z` in `alg`. The atoms of `x` are left factors.
     pub fn enforce_mul(&mut self, alg: &Algebra, x: &[Lin], y: &[Lin], z: &[Lin]) {
         let one = Fq::from(1u64);
         for k in 0..alg.dim {
@@ -684,11 +831,20 @@ impl Builder {
         self.raw.push(c);
     }
 
-    pub fn finish(self) -> (Circuit, Witness) {
-        let mut c = Circuit { n_bits: self.n_bits, fp_start: self.fp_start, rels: self.rels, raw: self.raw, max_products: 1 };
+    pub fn finish(mut self) -> (Circuit, Witness) {
+        self.flush();
+        let mut c = Circuit {
+            n_bits: self.n_bits,
+            fp_start: self.fp_start,
+            rels: self.rels,
+            groups: self.groups,
+            raw: self.raw,
+            max_products: 1,
+        };
         let mp = c.rels.iter().map(|r| c.rel_products(r)).max().unwrap_or(1);
+        let mg = c.groups.iter().map(|g| c.group_products(g)).max().unwrap_or(1);
         let mr = c.raw.iter().map(|r| r.products.len()).max().unwrap_or(1);
-        c.max_products = mp.max(mr);
+        c.max_products = mp.max(mg).max(mr);
         (c, Witness { vals: self.vals, bitvals: self.bitvals })
     }
 }
