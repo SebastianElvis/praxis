@@ -85,6 +85,13 @@ groups of relations. It is 1.8 times the paper's N.
 At `toy()` parameters the example encrypts in 21 s and decrypts in 149 s
 (streamed, with `G_2` subgroup checks on read).
 
+## Scope against the paper
+
+- The scheme of Appendix A (Figures 9 and 10) is complete. Its theorems hold for every Boolean quadratic system of a given shape (Sections 5.3, 5.4, 6.4).
+- At the paper's shape (N = 391,693, n_c = 1,694, F_max = 2,047) and Table 4 parameters, the ciphertext has the paper's element counts and size (8.48 GB against 8.46 GB as sent).
+- The paper gives only the size of its Groth16 encoding (Section 6.1): "N = 391,693 Boolean unknowns and 1,692 constraints in our encoding". It does not give the encoding itself.
+- `praxis-groth16` is an independent encoding with N = 712,447. Its soundness argument is in `crates/praxis-groth16/DESIGN.md`.
+
 ## Differences from the paper
 
 - The paper does not fix the hash functions. This code uses SHAKE256.
