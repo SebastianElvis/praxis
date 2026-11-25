@@ -2,7 +2,7 @@
 
 use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use ark_ec::{pairing::Pairing, AffineRepr, CurveGroup, PrimeGroup};
-use ark_ff::{Field, One, UniformRand};
+use ark_ff::{Field, One, UniformRand, Zero};
 use ark_std::test_rng;
 use praxis_groth16::consts::*;
 use praxis_groth16::gadgets::six_x_sq;
@@ -96,4 +96,33 @@ fn residue_witness_works() {
         }
     }
     assert!(seen.iter().filter(|s| **s).count() >= 2);
+}
+
+#[test]
+fn residue_class_works() {
+    let mut rng = test_rng();
+    let (p, q) = (rand_g1(&mut rng), rand_g2(&mut rng));
+    let x = miller(&p, &q) * miller(&(-p), &q);
+    let c = residue_class(&x).expect("class residue exists");
+    // c^lambda = x s with s in F_p6.
+    let d = pow(&c, &residue().lambda) * x.inverse().unwrap();
+    assert!(d.c1.is_zero());
+    assert!(residue_class(&miller(&p, &q)).is_none());
+}
+
+/// `[6x+2] Q + psi(Q) - psi^2(Q) + psi^3(Q)`, the end of the Miller loop.
+fn loop_end(q: &G2Affine) -> G2Affine {
+    let qp = Pt::from_affine(q);
+    let s = bn_x() * 6u32 + 2u32;
+    let p1 = G2Projective::from(psi(qp).to_affine());
+    let p2 = G2Projective::from(psi(psi(qp)).to_affine());
+    let p3 = G2Projective::from(psi(psi(psi(qp))).to_affine());
+    (G2Projective::from(*q).mul_bigint(s.to_u64_digits()) + p1 - p2 + p3).into_affine()
+}
+
+#[test]
+fn merged_subgroup_identity() {
+    let mut rng = test_rng();
+    assert!(loop_end(&rand_g2(&mut rng)).is_zero());
+    assert!(!loop_end(&non_subgroup_point()).is_zero());
 }

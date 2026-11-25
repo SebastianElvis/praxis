@@ -243,3 +243,37 @@ pub fn residue_witness(x: &Fq12) -> Option<(Fq12, usize)> {
     let c = cube_root(&c2)?;
     (pow(&c, &rs.lambda) == f).then_some((c, j))
 }
+
+/// Constants of the residue witness in the quotient `F_p12^* / F_p6^*`.
+pub struct ClassResidue {
+    /// `h_Q = (p^6 + 1) / r`.
+    pub h_q: BigUint,
+    /// `e = lambda^-1 mod h_Q`.
+    pub e: BigUint,
+}
+
+pub fn class_residue() -> &'static ClassResidue {
+    static R: OnceLock<ClassResidue> = OnceLock::new();
+    R.get_or_init(|| {
+        let p = p_big();
+        let r: BigUint = Fr::MODULUS.into();
+        let nq = p.pow(6) + 1u32;
+        assert!((&nq % &r).is_zero());
+        let h_q = &nq / &r;
+        let e = residue().lambda.modinv(&h_q).expect("gcd(lambda, h_Q) = 1");
+        ClassResidue { h_q, e }
+    })
+}
+
+/// Find `c` with `c^lambda = X s` for some `s` in `F_p6^*`. It exists
+/// exactly when the final exponentiation of `X` is 1. The quotient group
+/// has order `p^6 + 1 = r h_Q` and `gcd(lambda, h_Q) = 1`, so
+/// `c = X^(lambda^-1 mod h_Q)` works.
+pub fn residue_class(x: &Fq12) -> Option<Fq12> {
+    if x.is_zero() || !pow(x, &residue().h).is_one() {
+        return None;
+    }
+    let c = pow(x, &class_residue().e);
+    let d = pow(&c, &residue().lambda) * x.inverse()?;
+    d.c1.is_zero().then_some(c)
+}

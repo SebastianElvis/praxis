@@ -1,6 +1,6 @@
 //! The Groth16 verifier for a fixed key and fixed public inputs as a BQS.
 
-use crate::builder::{Atom, Builder, Circuit, Lin, QExpr};
+use crate::builder::{Atom, Builder, Circuit, Lin};
 use crate::consts::*;
 use crate::gadgets::*;
 use crate::native::{self, Line, Pt, Step};
@@ -16,10 +16,11 @@ use praxis_bqs::{Constraint, Shape, System};
 struct Fixed {
     /// `g0 = f(-alpha, beta) f(-L, gamma)`, Miller loops of the fixed pairs.
     g0: Fq12,
+    /// The class of `g0 = f(-alpha, beta) f(-L, gamma)`, or `None` if
+    /// `g0` lies in `F_p6` (then its class is trivial).
+    omega: Option<[Fq; 6]>,
     /// Lines of the Miller loop of `-delta`.
     dlines: Vec<Line>,
-    /// The 3-Sylow generator `g`; the witness picks `w in {1, g, g^2}`.
-    g: Fq12,
 }
 
 /// Proof-dependent inputs of the builder.
@@ -27,9 +28,8 @@ struct Inputs {
     a: (Fq, Fq),
     b: Pt,
     c: (Fq, Fq),
-    /// The residue witness `c` with `c^lambda = X g^j`.
-    res: Fq12,
-    j: usize,
+    /// The class `gamma` of the residue witness `c ~ gamma + w`.
+    gamma: [Fq; 6],
 }
 
 /// `F_p` variable ids of the proof coordinates.
@@ -60,7 +60,6 @@ pub struct Groth16Bqs {
 
 /// Build all relations. The structure does not depend on the values in `inp`.
 fn build(b: &mut Builder, fx: &Fixed, inp: &Inputs) -> Layout {
-    let one = Fq::one();
     // Proof coordinates.
     let xa = b.fp(inp.a.0);
     let ya = b.fp(inp.a.1);
@@ -76,70 +75,58 @@ fn build(b: &mut Builder, fx: &Fixed, inp: &Inputs) -> Layout {
         yc: var_id(&yc),
     };
 
-    // A, C in E(F_p) = G1. B in E'(F_p2) and in G2.
+    // A, C in E(F_p) = G1. B in E'(F_p2); the Miller loop end checks B in G2.
     g1_on_curve(b, &xa, &ya);
     g1_on_curve(b, &xc, &yc);
     g2_on_curve(b, &bv);
-    g2_subgroup_check(b, &bv);
+    // Line scalings: a = x_A / y_A, a_C = x_C / y_C, c' = 1 / y_C.
+    let one = Lin::constant(Fq::one());
+    let a = fp_div(b, &xa, &ya);
+    let ac = fp_div(b, &xc, &yc);
+    let cc = fp_div(b, &one, &yc);
 
-    // Residue witness c and its inverse.
-    let c = b.alloc(&fq12_to(&inp.res));
-    let cinv = b.alloc(&fq12_to(&inp.res.inverse().unwrap_or_default()));
-    b.enforce_mul(fp12(), &c, &cinv, &ext_const(&fq12_to(&Fq12::one())));
+    // Class of the residue witness c, and of c^-1 (it is -gamma).
+    let gamma = b.alloc(&inp.gamma);
+    let ngamma = ext_neg(&gamma);
 
-    // Miller loop of (A, B) and (C, -delta), times c^-(6x+2).
-    // Invariant: h = f_e(A, B) f_e(C, -delta) c^-e after the prefix e of 6x+2.
-    let mut h = cinv.clone();
+    // Miller loop of (A, B) and (C, -delta), times c^-(6x+2), as classes.
+    // Invariant: tau + w ~ f_e(A, B) f_e(C, -delta) c^-e after the prefix e.
+    let mut tau = ngamma.clone();
     let mut t = bv.clone();
     for (st, dl) in native::steps().into_iter().zip(&fx.dlines) {
-        let q = match st {
-            Step::Dbl => None,
-            Step::Add(d) => Some(if d > 0 { bv.clone() } else { bv.neg() }),
-            Step::Frob1 => Some(psi(&bv)),
-            Step::Frob2 => Some(psi(&psi(&bv)).neg()),
+        let (lam, nt) = match st {
+            Step::Dbl => g2_double(b, &t),
+            Step::Add(d) => g2_add(b, &t, &if d > 0 { bv.clone() } else { bv.neg() }),
+            Step::Frob1 => g2_add(b, &t, &psi(&bv)),
+            Step::Frob2 => g2_add(b, &t, &psi(&psi(&bv)).neg()),
         };
-        let (lam, nt) = match (&q, st) {
-            (None, _) => {
-                let (l, n) = g2_double(b, &t);
-                (l, Some(n))
-            }
-            (Some(q), Step::Frob2) => (g2_chord(b, &t, q), None),
-            (Some(q), _) => {
-                let (l, n) = g2_add(b, &t, q);
-                (l, Some(n))
-            }
-        };
-        let (mu, nu) = line_coeffs(b, &lam, &t, &xa);
+        let (mu, nu) = line_coeffs_scaled(b, &lam, &t, &ya, &a);
+        let sigma = cls_line_pair(b, &beta_a(&mu, &nu), &beta_c(dl, &ac, &cc));
         if st == Step::Dbl {
-            h = b.mul(fp12(), &h, &h);
+            tau = cls_sq(b, &tau);
         }
-        h = b.mul(fp12(), &line_at_a(&ya, &nu, &mu), &h);
-        h = b.mul(fp12(), &line_at_c(dl, &xc, &yc), &h);
+        tau = cls_mul(b, &tau, &sigma);
         match st {
-            Step::Add(1) => h = b.mul(fp12(), &cinv, &h),
-            Step::Add(_) => h = b.mul(fp12(), &c, &h),
+            Step::Add(1) => tau = cls_mul(b, &tau, &ngamma),
+            Step::Add(_) => tau = cls_mul(b, &tau, &gamma),
             _ => {}
         }
-        if let Some(n) = nt {
-            t = n;
-        }
+        t = nt;
     }
+    // Subgroup check: [6x+2] B + psi(B) - psi^2(B) = -psi^3(B).
+    let p3 = psi(&psi(&psi(&bv))).neg();
+    b.enforce_eq(&t.x, &p3.x);
+    b.enforce_eq(&t.y, &p3.y);
 
-    // Final check: h g0 w = c^(p - p^2 + p^3), with w = 1, g or g^2.
-    let r1 = b.mul(fp12(), &apply_map(frobenius(1), &c), &apply_map(frobenius(3), &c));
-    let b1 = b.bit(inp.j == 1);
-    let b2 = b.bit(inp.j == 2);
-    bits_exclusive(b, &b1, &b2);
-    let g0 = fq12_to(&fx.g0);
-    let d1 = fq12_to(&(fx.g0 * (fx.g - Fq12::one())));
-    let d2 = fq12_to(&(fx.g0 * (fx.g.square() - Fq12::one())));
-    let gw: Ext = (0..12).map(|k| Lin::constant(g0[k]).add(&b1.scale(d1[k])).add(&b2.scale(d2[k]))).collect();
-    let f2 = apply_map(frobenius(2), &cinv);
-    for k in 0..12 {
-        let mut q = QExpr::default();
-        q.add_alg(fp12(), &gw, &h, k, one);
-        q.add_alg(fp12(), &r1, &f2, k, -one);
-        b.enforce(q);
+    // Final check: (tau + w) g0 ~ Frob_1(c) Frob_3(c) Frob_2(c^-1).
+    let f1 = apply_map(frobenius_class(1), &gamma);
+    let f3 = apply_map(frobenius_class(3), &gamma);
+    let f2 = apply_map(frobenius_class(2), &ngamma);
+    let r1 = cls_mul(b, &f1, &f3);
+    let r2 = cls_mul(b, &r1, &f2);
+    match &fx.omega {
+        Some(om) => cls_enforce_mul(b, &tau, &ext_const(om), &r2),
+        None => b.enforce_eq(&tau, &r2),
     }
     layout
 }
@@ -149,16 +136,34 @@ fn assert_group_facts() {
     let (p, r) = (p_big(), r_big());
     assert!(p.bits() as usize <= NBITS, "p < 2^254");
     // #E(F_p) = r = p + 1 - t with t - 1 = 6x^2.
-    assert_eq!(&p - &r, six_x_sq());
-    // #E'(F_p2) = r (2p - r). It is odd (no point with y = 0), and r^2
-    // does not divide it (so E'(F_p2)[r] = G2).
-    let h2 = BigUint::from(2u32) * &p - &r;
-    assert!(h2.bit(0) && r.bit(0));
-    assert!(!(&h2 % &r).is_zero());
-    // lambda = 6x + 2 + p - p^2 + p^3 is a multiple of r, and w is an r-th power.
-    let rs = native::residue();
-    assert!((&rs.lambda % &r).is_zero());
-    assert!(native::pow(&rs.g, &rs.h).is_one());
+    let t = six_x_sq() + 1u32;
+    assert_eq!(&p + 1u32 - &t, r);
+    // #E'(F_p2) = r (2p - r) is odd, so no point has y = 0.
+    let n2 = &r * (BigUint::from(2u32) * &p - &r);
+    assert!(n2.bit(0));
+    // The end of the Miller loop checks (a + b psi) B = O with
+    // a + b psi = [6x + 2] + psi - psi^2 + psi^3 reduced by psi^2 = t psi - p.
+    // Then [N] B = O with N = a^2 + a b t + b^2 p, and gcd(N, n2) = r.
+    let x = bn_x();
+    let (pi, ti) = (num_bigint::BigInt::from(p.clone()), num_bigint::BigInt::from(t.clone()));
+    let a = num_bigint::BigInt::from(&x * 6u32 + 2u32) + &pi - &ti * &pi;
+    let bb = num_bigint::BigInt::from(1) - &ti + &ti * &ti - &pi;
+    let nn = &a * &a + &a * &bb * &ti + &bb * &bb * &pi;
+    let nn = nn.to_biguint().expect("N > 0");
+    assert_eq!(num_integer_gcd(&nn, &n2), r, "gcd(N, #E'(F_p2)) = r");
+    // lambda = 6x + 2 + p - p^2 + p^3 is a multiple of r.
+    assert!((&native::residue().lambda % &r).is_zero());
+    let _ = native::class_residue();
+}
+
+fn num_integer_gcd(a: &BigUint, b: &BigUint) -> BigUint {
+    let (mut a, mut b) = (a.clone(), b.clone());
+    while !b.is_zero() {
+        let t = &a % &b;
+        a = b;
+        b = t;
+    }
+    a
 }
 
 /// The point `[k] Q` multiples reached by the Miller loop, as integers mod r.
@@ -188,17 +193,6 @@ fn assert_miller_nondegenerate() {
         assert!(k != kq && k != neg(&kq), "degenerate Miller chord");
         k = (&k + &kq) % &r;
     }
-    // The NAF prefixes of 6x^2 in the subgroup check never meet +-1.
-    let mut d = naf(&six_x_sq());
-    d.reverse();
-    let mut k = BigUint::one();
-    for &di in &d[1..] {
-        k = (&k * 2u32) % &r;
-        if di != 0 {
-            assert!(k != BigUint::one() && k != &r - 1u32);
-            k = if di > 0 { (&k + 1u32) % &r } else { (&k + &r - 1u32) % &r };
-        }
-    }
 }
 
 impl Groth16Bqs {
@@ -221,11 +215,12 @@ impl Groth16Bqs {
             g0 *= native::miller(&(-l), &vk.gamma_g2);
         }
         let dlines = native::lines(Pt::from_affine(&(-vk.delta_g2)));
-        let fixed = Fixed { g0, dlines, g: native::residue().g };
+        let omega = (!g0.c1.is_zero()).then(|| fq6_to(&(g0.c0 * g0.c1.inverse().unwrap())));
+        let fixed = Fixed { g0, omega, dlines };
 
         // Build the structure with placeholder values.
         let (g1, g2) = (G1Affine::generator(), G2Affine::generator());
-        let inp = Inputs { a: g1.xy().unwrap(), b: Pt::from_affine(&g2), c: g1.xy().unwrap(), res: Fq12::one(), j: 0 };
+        let inp = Inputs { a: g1.xy().unwrap(), b: Pt::from_affine(&g2), c: g1.xy().unwrap(), gamma: [Fq::one(); 6] };
         let mut b = Builder::new();
         let layout = build(&mut b, &fixed, &inp);
         let (circuit, _) = b.finish();
@@ -244,16 +239,18 @@ impl Groth16Bqs {
         }
         let (cx, cy) = c.xy().unwrap();
         let x = native::miller(&a, &b) * native::miller_lines(&self.fixed.dlines, cx, cy) * self.fixed.g0;
-        let (res, j) = native::residue_witness(&x)?;
-        let (w, ok) = self.assignment(proof, res, j);
+        let res = native::residue_class(&x)?;
+        let (w, ok) = self.assignment(proof, res, 0);
         ok.then_some(w)
     }
 
-    /// The assignment for `proof` with a given residue witness `(res, j)`,
-    /// and whether it satisfies every relation. For tests.
+    /// The assignment for `proof` with a given residue witness `res`, and
+    /// whether it satisfies every relation. For tests. `_j` is unused (the
+    /// class encoding needs no selector); it stays for API stability.
     #[doc(hidden)]
-    pub fn assignment(&self, proof: &Proof<Bn254>, res: Fq12, j: usize) -> (Vec<bool>, bool) {
-        let inp = Inputs { a: proof.a.xy().unwrap(), b: Pt::from_affine(&proof.b), c: proof.c.xy().unwrap(), res, j };
+    pub fn assignment(&self, proof: &Proof<Bn254>, res: Fq12, _j: usize) -> (Vec<bool>, bool) {
+        let gamma = fq6_to(&(res.c0 * res.c1.inverse().unwrap_or_default()));
+        let inp = Inputs { a: proof.a.xy().unwrap(), b: Pt::from_affine(&proof.b), c: proof.c.xy().unwrap(), gamma };
         let mut b = Builder::new();
         let layout = build(&mut b, &self.fixed, &inp);
         assert_eq!(layout, self.layout);
