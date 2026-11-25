@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/praxis-bqs", "crates/praxis", "crates/praxis-groth16"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ark-ff = { version = "0.5", features = ["parallel", "asm"] }
+ark-ec = { version = "0.5", features = ["parallel"] }
+ark-poly = { version = "0.5", features = ["parallel"] }
+ark-bn254 = { version = "0.5", features = ["curve"] }
+ark-serialize = { version = "0.5", features = ["derive"] }
+ark-std = { version = "0.5", features = ["parallel"] }
+ark-groth16 = { version = "0.5", features = ["parallel"] }
+ark-relations = "0.5"
+ark-snark = "0.5"
+rayon = "1.10"
+rand = "0.8"
+rand_chacha = "0.3"
+sha3 = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+num-bigint = "0.4"
+proptest = "1"
+
+[profile.release]
+debug = 1
+codegen-units = 16
+
+[profile.test]
+opt-level = 3

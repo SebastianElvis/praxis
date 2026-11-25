@@ -1,0 +1,15 @@
+[package]
+name = "praxis-bqs"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Boolean quadratic systems (BQS) for the Praxis witness encryption scheme"
+
+[dependencies]
+ark-ff.workspace = true
+ark-bn254.workspace = true
+ark-std.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

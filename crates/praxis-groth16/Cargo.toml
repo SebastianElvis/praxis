@@ -1,0 +1,23 @@
+[package]
+name = "praxis-groth16"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Encode a BN254 Groth16 verifier as a Boolean quadratic system for Praxis"
+
+[dependencies]
+praxis-bqs = { path = "../praxis-bqs" }
+ark-ff.workspace = true
+ark-ec.workspace = true
+ark-bn254.workspace = true
+ark-std.workspace = true
+ark-groth16.workspace = true
+ark-relations.workspace = true
+ark-snark.workspace = true
+rayon.workspace = true
+num-bigint.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+praxis = { path = "../praxis" }
+rand_chacha.workspace = true
