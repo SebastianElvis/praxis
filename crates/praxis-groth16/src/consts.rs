@@ -1,0 +1,189 @@
+//! Field constants and the multiplication tensors of `F_p`, `F_p2`, `F_p12`.
+//!
+//! The base field is `F_p` (`ark_bn254::Fq`). The BQS field is `F_q`
+//! (`ark_bn254::Fr`). Coordinates of `F_p12` follow the arkworks tower:
+//! index `6a + 2b + c` is `c_a.c_b.c_c` of `Fq12 { c0, c1 }`.
+
+use ark_bn254::{Fq, Fq12, Fq2, Fq6, Fr};
+use ark_ff::{BigInt, Field, PrimeField, Zero};
+use num_bigint::BigUint;
+use std::sync::OnceLock;
+
+/// Bits that represent one `F_p` value. A value is `sum_s 2^s x_s`, in `[0, 2^254)`.
+pub const NBITS: usize = 254;
+/// Bits in one limb of the left factor of a product.
+pub const LIMB: usize = 32;
+
+/// `p` as an integer.
+pub fn p_big() -> BigUint {
+    Fq::MODULUS.into()
+}
+/// `q` as an integer.
+pub fn q_big() -> BigUint {
+    Fr::MODULUS.into()
+}
+/// `r = q`, the group order, as an integer.
+pub fn r_big() -> BigUint {
+    Fr::MODULUS.into()
+}
+pub fn fq_big(x: Fq) -> BigUint {
+    x.into_bigint().into()
+}
+pub fn fq_from_big(x: &BigUint) -> Fq {
+    Fq::from(x.clone())
+}
+
+/// An integer `v < p` as an element of `F_q`.
+pub fn fr_of_int(v: &BigInt<4>) -> Fr {
+    let mut v = *v;
+    if v >= Fr::MODULUS {
+        use ark_ff::BigInteger;
+        v.sub_with_borrow(&Fr::MODULUS);
+    }
+    Fr::from_bigint(v).expect("value below q")
+}
+
+pub fn fq12_to(x: &Fq12) -> [Fq; 12] {
+    let mut o = [Fq::zero(); 12];
+    for (a, c6) in [x.c0, x.c1].iter().enumerate() {
+        for (b, c2) in [c6.c0, c6.c1, c6.c2].iter().enumerate() {
+            o[6 * a + 2 * b] = c2.c0;
+            o[6 * a + 2 * b + 1] = c2.c1;
+        }
+    }
+    o
+}
+
+pub fn fq12_from(c: &[Fq]) -> Fq12 {
+    assert_eq!(c.len(), 12);
+    let f2 = |i: usize| Fq2::new(c[i], c[i + 1]);
+    Fq12::new(Fq6::new(f2(0), f2(2), f2(4)), Fq6::new(f2(6), f2(8), f2(10)))
+}
+
+pub fn fq2_to(x: &Fq2) -> [Fq; 2] {
+    [x.c0, x.c1]
+}
+
+/// A commutative `F_p`-algebra with a fixed basis, given by its
+/// multiplication tensor: `(x y)_k = sum_{(i, j, m) in by_k[k]} m x_i y_j`.
+#[derive(Clone, Debug)]
+pub struct Algebra {
+    pub dim: usize,
+    pub by_k: Vec<Vec<(usize, usize, Fq)>>,
+}
+
+impl Algebra {
+    fn from_mul(dim: usize, mul: impl Fn(usize, usize) -> Vec<Fq>) -> Self {
+        let mut by_k = vec![Vec::new(); dim];
+        for i in 0..dim {
+            for j in 0..dim {
+                for (k, m) in mul(i, j).into_iter().enumerate() {
+                    if !m.is_zero() {
+                        by_k[k].push((i, j, m));
+                    }
+                }
+            }
+        }
+        Self { dim, by_k }
+    }
+    /// The product of two coordinate vectors.
+    pub fn mul_vals(&self, x: &[Fq], y: &[Fq]) -> Vec<Fq> {
+        self.by_k.iter().map(|t| t.iter().map(|&(i, j, m)| m * x[i] * y[j]).sum()).collect()
+    }
+}
+
+pub fn fp() -> &'static Algebra {
+    static A: OnceLock<Algebra> = OnceLock::new();
+    A.get_or_init(|| Algebra::from_mul(1, |_, _| vec![Fq::from(1u64)]))
+}
+
+pub fn fp2() -> &'static Algebra {
+    static A: OnceLock<Algebra> = OnceLock::new();
+    A.get_or_init(|| {
+        let e = |i: usize| if i == 0 { Fq2::new(1u64.into(), 0u64.into()) } else { Fq2::new(0u64.into(), 1u64.into()) };
+        Algebra::from_mul(2, |i, j| fq2_to(&(e(i) * e(j))).to_vec())
+    })
+}
+
+/// The unit vector `e_i` of `F_p12`.
+pub fn fq12_unit(i: usize) -> Fq12 {
+    let mut c = [Fq::zero(); 12];
+    c[i] = Fq::from(1u64);
+    fq12_from(&c)
+}
+
+pub fn fp12() -> &'static Algebra {
+    static A: OnceLock<Algebra> = OnceLock::new();
+    A.get_or_init(|| Algebra::from_mul(12, |i, j| fq12_to(&(fq12_unit(i) * fq12_unit(j))).to_vec()))
+}
+
+/// The matrix of an `F_p`-linear map on `F_p12`: entry `[i]` lists the
+/// nonzero coordinates `(k, m)` of the image of `e_i`.
+pub type LinMap = Vec<Vec<(usize, Fq)>>;
+
+pub fn fq12_linmap(f: impl Fn(Fq12) -> Fq12) -> LinMap {
+    (0..12)
+        .map(|i| fq12_to(&f(fq12_unit(i))).iter().enumerate().filter(|(_, m)| !m.is_zero()).map(|(k, m)| (k, *m)).collect())
+        .collect()
+}
+
+/// The Frobenius map `x -> x^(p^k)` as a matrix. It is `F_p`-linear.
+pub fn frobenius(k: usize) -> &'static LinMap {
+    static F: OnceLock<Vec<LinMap>> = OnceLock::new();
+    &F.get_or_init(|| {
+        (0..4)
+            .map(|k| {
+                fq12_linmap(|mut x| {
+                    x.frobenius_map_in_place(k);
+                    x
+                })
+            })
+            .collect()
+    })[k]
+}
+
+/// Little-endian non-adjacent form of `n`.
+pub fn naf(n: &BigUint) -> Vec<i8> {
+    let mut n = n.clone();
+    let mut out = Vec::new();
+    let one = BigUint::from(1u32);
+    while n > BigUint::zero() {
+        if n.bit(0) {
+            let low2 = (&n % 4u32).to_u32_digits().first().copied().unwrap_or(0);
+            if low2 == 1 {
+                out.push(1);
+                n -= &one;
+            } else {
+                out.push(-1);
+                n += &one;
+            }
+        } else {
+            out.push(0);
+        }
+        n >>= 1;
+    }
+    out
+}
+
+/// The BN parameter `x` with `p = 36x^4 + 36x^3 + 24x^2 + 6x + 1`.
+pub fn bn_x() -> BigUint {
+    BigUint::from(4965661367192848881u64)
+}
+
+/// `F_p2` coordinates of `xi = 9 + u`, the sextic non-residue.
+pub fn xi() -> Fq2 {
+    Fq2::new(9u64.into(), 1u64.into())
+}
+
+/// `psi(x, y) = (conj(x) * PSI_X, conj(y) * PSI_Y)` on the twist `E'`.
+pub fn psi_consts() -> (Fq2, Fq2) {
+    let p = p_big();
+    let e3: BigUint = (&p - 1u32) / 3u32;
+    let e2: BigUint = (&p - 1u32) / 2u32;
+    (xi().pow(e3.to_u64_digits()), xi().pow(e2.to_u64_digits()))
+}
+
+/// `b' = 3 / xi`, the constant of the twist `E': y^2 = x^3 + b'`.
+pub fn twist_b() -> Fq2 {
+    Fq2::new(3u64.into(), 0u64.into()) * xi().inverse().unwrap()
+}
