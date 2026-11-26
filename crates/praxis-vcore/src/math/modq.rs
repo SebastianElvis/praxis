@@ -14,7 +14,8 @@ pub open spec fn P() -> int {
     21888242871839275222246405745257275088696311157297823662689037894645226208583int
 }
 
-/// `2^64`.
+/// `2^64`. Inlined, so that the solver sees a numeral.
+#[verifier::inline]
 pub open spec fn B64() -> int {
     0x1_0000_0000_0000_0000int
 }

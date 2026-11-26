@@ -7,3 +7,4 @@
 pub mod fq;
 pub mod fr;
 pub mod limbs;
+pub mod recode;

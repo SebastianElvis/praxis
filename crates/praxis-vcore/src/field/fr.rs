@@ -1,9 +1,11 @@
 //! The field `F_q` of BN254 in Montgomery form, as `ark_bn254::Fr` stores it.
 //!
-//! Status: bodies marked `external_body` are trusted until milestone W2
-//! proves them.
+//! All bodies are verified. `v()` is `mv(lval(l), rinv(), Q())`, and
+//! `R rinv() = 1 mod Q` (see `lemma_constants`).
 use super::limbs::*;
 use crate::math::modq::*;
+use crate::math::powlemmas::*;
+use vstd::arithmetic::power2::*;
 use vstd::prelude::*;
 
 verus! {
@@ -43,63 +45,111 @@ pub proof fn lemma_constants()
         lval(R1) == (B64() * B64() * B64() * B64()) % Q(),
         lval(R2) == (B64() * B64() * B64() * B64() * B64() * B64() * B64() * B64()) % Q(),
         (B64() * B64() * B64() * B64() * rinv()) % Q() == 1,
+        lval(MOD) < B64() * B64() * B64() * B64() / 4,
+        (MOD[0] as int * INV as int + 1) % B64() == 0,
+        lval(R1) < Q(),
+        lval(R2) < Q(),
+        B64() * B64() * B64() * B64() * B64() * B64() * B64() * B64()
+            == (B64() * B64() * B64() * B64()) * (B64() * B64() * B64() * B64()),
 {
     assert(lval(MOD) == Q()) by (compute_only);
     assert(lval(R1) == (B64() * B64() * B64() * B64()) % Q()) by (compute_only);
     assert(lval(R2) == (B64() * B64() * B64() * B64() * B64() * B64() * B64() * B64()) % Q()) by (compute_only);
     assert((B64() * B64() * B64() * B64() * rinv()) % Q() == 1) by (compute_only);
+    assert(lval(MOD) < B64() * B64() * B64() * B64() / 4) by (compute_only);
+    assert((MOD[0] as int * INV as int + 1) % B64() == 0) by (compute_only);
+    assert(lval(R1) < Q()) by (compute_only);
+    assert(lval(R2) < Q()) by (compute_only);
+    assert(B64() * B64() * B64() * B64() * B64() * B64() * B64() * B64()
+        == (B64() * B64() * B64() * B64()) * (B64() * B64() * B64() * B64())) by (compute_only);
 }
 
-#[verifier::external_body]
 pub fn zero() -> (r: Fr)
     ensures r.wf(), r.v() == 0,
 {
-    Fr { l: [0; 4] }
+    let r = Fr { l: [0; 4] };
+    proof {
+        lemma_q_pos();
+        assert(lval(r.l) == 0);
+    }
+    r
 }
 
-#[verifier::external_body]
 pub fn one() -> (r: Fr)
     ensures r.wf(), r.v() == 1,
 {
+    proof {
+        lemma_constants();
+        lemma_q_pos();
+        lemma_mv_one(B64() * B64() * B64() * B64(), rinv(), Q());
+    }
     Fr { l: R1 }
 }
 
-#[verifier::external_body]
 pub fn from_u64(x: u64) -> (r: Fr)
     ensures r.wf(), r.v() == x as int % Q(),
 {
+    proof {
+        lemma_constants();
+        lemma_q_pos();
+        assert(lval([x, 0, 0, 0]) == x);
+        lemma_mv_from(x as int, B64() * B64() * B64() * B64(), rinv(), Q());
+    }
     Fr { l: mont_mul(&[x, 0, 0, 0], &R2, &MOD, INV, Ghost(rinv())) }
 }
 
-#[verifier::external_body]
 pub fn add(a: &Fr, b: &Fr) -> (r: Fr)
     requires a.wf(), b.wf(),
     ensures r.wf(), r.v() == (a.v() + b.v()) % Q(),
 {
-    Fr { l: add_mod(&a.l, &b.l, &MOD) }
+    proof {
+        lemma_constants();
+        lemma_q_pos();
+        lemma_mv_add(lval(a.l), lval(b.l), rinv(), Q());
+    }
+    let r = Fr { l: add_mod(&a.l, &b.l, &MOD) };
+    proof { lemma_canon_ops(lval(a.l), lval(b.l)); }
+    r
 }
 
-#[verifier::external_body]
 pub fn sub(a: &Fr, b: &Fr) -> (r: Fr)
     requires a.wf(), b.wf(),
     ensures r.wf(), r.v() == (a.v() - b.v()) % Q(),
 {
-    Fr { l: sub_mod(&a.l, &b.l, &MOD) }
+    proof {
+        lemma_constants();
+        lemma_q_pos();
+        lemma_mv_sub(lval(a.l), lval(b.l), rinv(), Q());
+    }
+    let r = Fr { l: sub_mod(&a.l, &b.l, &MOD) };
+    proof { lemma_canon_ops(lval(a.l), lval(b.l)); }
+    r
 }
 
-#[verifier::external_body]
 pub fn neg(a: &Fr) -> (r: Fr)
     requires a.wf(),
     ensures r.wf(), r.v() == (-a.v()) % Q(),
 {
+    proof {
+        lemma_constants();
+        lemma_q_pos();
+        assert(lval([0u64, 0, 0, 0]) == 0);
+        lemma_mv_sub(0, lval(a.l), rinv(), Q());
+        assert(mv(0, rinv(), Q()) == 0);
+        lemma_canon_ops(0, lval(a.l));
+    }
     Fr { l: sub_mod(&[0; 4], &a.l, &MOD) }
 }
 
-#[verifier::external_body]
 pub fn mul(a: &Fr, b: &Fr) -> (r: Fr)
     requires a.wf(), b.wf(),
     ensures r.wf(), r.v() == (a.v() * b.v()) % Q(),
 {
+    proof {
+        lemma_constants();
+        lemma_q_pos();
+        lemma_mv_mul(lval(a.l), lval(b.l), rinv(), Q());
+    }
     Fr { l: mont_mul(&a.l, &b.l, &MOD, INV, Ghost(rinv())) }
 }
 
@@ -121,27 +171,66 @@ pub fn is_zero(a: &Fr) -> (r: bool)
 }
 
 /// Distinct canonical limbs give distinct values (multiplication by `R^{-1}` is injective).
-#[verifier::external_body]
 pub proof fn lemma_v_inj(a: Fr, b: Fr)
     requires a.wf(), b.wf(),
     ensures (a.v() == b.v()) == (lval(a.l) == lval(b.l)),
 {
+    lemma_constants();
+    lemma_lval_bound(a.l);
+    lemma_lval_bound(b.l);
+    lemma_mv_inj(lval(a.l), lval(b.l), B64() * B64() * B64() * B64(), rinv(), Q());
 }
 
-/// `a^e`, for the exponent `e` given as limbs, with a fixed schedule.
-#[verifier::external_body]
+/// `a^e`, for the exponent `e` given as limbs, with a fixed schedule:
+/// one squaring for each of the 256 bits, from bit 255 down to bit 0.
 pub fn pow(a: &Fr, e: &[u64; 4]) -> (r: Fr)
     requires a.wf(),
     ensures r.wf(), r.v() == fpow(a.v(), lval(*e) as nat),
 {
     let mut acc = one();
-    for i in 0..256usize {
-        let i = 255 - i;
-        acc = mul(&acc, &acc);
-        if (e[i / 64] >> (i % 64)) & 1 == 1 {
-            acc = mul(&acc, a);
+    proof {
+        lemma_q_pos();
+        lemma_lhi(*e, 4);
+    }
+    let mut w: usize = 4;
+    // Invariant: acc = a^(value of limbs w..4).
+    while w > 0
+        invariant
+            w <= 4, a.wf(), acc.wf(),
+            acc.v() == mpow(a.v(), lhi(*e, w as int) as nat, Q()),
+        decreases w,
+    {
+        w = w - 1;
+        let x = e[w];
+        let ghost h = lhi(*e, w + 1);
+        proof {
+            lemma_lhi(*e, w + 1);
+            lemma_bits_ends(h, x);
+        }
+        let mut s: u64 = 64;
+        // Invariant: acc = a^(h 2^(64 - s) + x / 2^s), the bits above bit s.
+        while s > 0
+            invariant
+                s <= 64, a.wf(), acc.wf(), h >= 0,
+                acc.v() == mpow(a.v(), (h * pow2((64 - s) as nat) + x as int / (pow2(s as nat) as int)) as nat, Q()),
+            decreases s,
+        {
+            s = s - 1;
+            proof { lemma_bits_step(h, x, s); }
+            let ghost n = (h * pow2((63 - s) as nat) + x as int / (pow2((s + 1) as nat) as int)) as nat;
+            let ghost bit = ((x >> s) & 1) as int;
+            proof { lemma_mpow_step(a.v(), n, bit, Q()); }
+            acc = mul(&acc, &acc);
+            if (x >> s) & 1 == 1 {
+                acc = mul(&acc, a);
+            }
+        }
+        proof {
+            reveal_with_fuel(lhi, 2);
+            lemma_lhi(*e, w as int);
         }
     }
+    proof { lemma_fpow_mpow(a.v(), lval(*e) as nat); }
     acc
 }
 
