@@ -10,6 +10,8 @@
 //! - `field`: exec field elements in Montgomery form (`Fr` mod q, `Fq` mod p).
 //! - `framing`: the byte format of a ciphertext, with a parser proved
 //!   sound and complete against the spec `encode`.
+//! - `scheme_alg`: the scalar algebra of `Enc` and `Dec` (grid, weights,
+//!   cancellation, sampler, every exponent), proved against `spec/`.
 
 #![allow(non_snake_case)]
 // Spec-only imports look unused to rustc, which erases ghost code.
@@ -23,3 +25,4 @@ pub mod framing;
 pub mod math;
 pub mod ring;
 pub mod spec;
+pub mod scheme_alg;

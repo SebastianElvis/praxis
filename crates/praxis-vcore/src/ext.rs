@@ -271,7 +271,8 @@ pub fn div_exact_p(f: &Vec<Fr>, n: usize, c0: &Fr) -> (r: Option<Vec<Fr>>)
     ensures
         r.is_some() == pdivides(vals(f@), n as nat, c0.v()),
         match r {
-            Some(q) => wfs(q@) && q.len() == n - 1 && peq(vals(f@), pmul(vals(q@), ppoly(n as nat, c0.v()))),
+            Some(q) => wfs(q@) && q.len() == n - 1 && vals(q@) == dquot(vals(f@), n as nat)
+                && peq(vals(f@), pmul(vals(q@), ppoly(n as nat, c0.v()))),
             None => true,
         },
 {
@@ -340,6 +341,7 @@ pub fn div_exact_p(f: &Vec<Fr>, n: usize, c0: &Fr) -> (r: Option<Vec<Fr>>)
         lemma_div_iff(vf, n as nat, c);
         lemma_div_sound(vf, n as nat, c);
     }
+    assert(vals(q@) =~= dquot(vf, n as nat));
     Some(q)
 }
 

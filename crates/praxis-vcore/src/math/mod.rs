@@ -7,3 +7,4 @@ pub mod modq;
 pub mod poly;
 pub mod ext_spec;
 pub mod powlemmas;
+pub mod bridge;
