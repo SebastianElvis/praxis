@@ -32,7 +32,7 @@ pub struct Preset {
 impl Preset {
     /// Small parameters for tests. They give no security.
     pub fn toy() -> Self {
-        Self { d_r: 4, k: 1, c0: 5, k1: 2, k2: 2, g: 1000, j: 2, j2: 1, seed_bytes: 32 }
+        Self { d_r: 4, k: 1, c0: 5, k1: 2, k2: 2, g: 1001, j: 2, j2: 1, seed_bytes: 32 }
     }
 
     /// The parameters of Table 4, at lambda = 100.
@@ -148,8 +148,12 @@ impl Params {
         if p.k1 * p.k2 * 2 != n {
             return bad(format!("K1 K2 = {} must equal n/2 = {}", p.k1 * p.k2, n / 2));
         }
-        if p.g < 1 {
-            return bad("g must be >= 1".into());
+        if p.g < 1 || p.g % 2 == 0 {
+            // Lean's Params.Valid needs an odd g (SPEC_ALIGNMENT.md, item 13).
+            return bad("g must be odd and >= 1".into());
+        }
+        if praxis_vcore::cap::search_cap(p.g, shape.n_vars as u64, 0).is_none() {
+            return bad("100 g^2 (N + 4) must fit in 128 bits".into());
         }
         // 2B + 1 < q with B = (N+1)(g+1). Both sides fit in 256 bits; q > 2^253.
         let b = (shape.n_vars as u128 + 1) * (p.g as u128 + 1);

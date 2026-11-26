@@ -16,6 +16,7 @@
 #![allow(unused_imports)]
 #![allow(unused_variables)]
 
+pub mod cap;
 pub mod field;
 pub mod framing;
 pub mod math;

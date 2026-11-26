@@ -711,15 +711,16 @@ pub fn decrypt_from<B: Backend, S: System + ?Sized>(
     Ok((xor(&masked, &key), DecInfo { t, search: stats }))
 }
 
-/// The largest `|t|` that `Dec` searches: `min(B, 10 g sqrt(N + 4))`.
+/// The largest `|t|` that `Dec` searches: `min(B, ceil(10 g sqrt(N + 4)))`,
+/// computed exactly by the verified `praxis_vcore::cap::search_cap`.
 ///
 /// `t = r(w) - c_w` is a sum of independent bounded terms whose ranges have
 /// squares summing to at most `g^2 (N + 4) / 4`. By Hoeffding's inequality,
 /// `Pr[|t| > 10 g sqrt(N+4)] <= 2 exp(-800)`. The cap keeps `Dec` finite on
 /// malformed ciphertexts (Section 5.2: a capped search adds this to the error).
+/// `Params::new` rejects parameters where the product overflows.
 pub fn search_cap(p: &Params) -> u128 {
-    let cap = 10.0 * p.g as f64 * (p.n_vars() as f64 + 4.0).sqrt();
-    p.search_bound().min(cap.ceil() as u128)
+    praxis_vcore::cap::search_cap(p.g, p.n_vars() as u64, p.search_bound()).expect("Params::new checks the cap fits")
 }
 
 /// Check the lengths of all parts of a ciphertext against the parameters.
