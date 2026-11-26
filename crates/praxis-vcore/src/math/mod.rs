@@ -6,5 +6,8 @@ pub mod le;
 pub mod modq;
 pub mod poly;
 pub mod ext_spec;
+pub mod interp;
+pub mod qap_pts;
+pub mod qap_vals;
 pub mod ntt_spec;
 pub mod powlemmas;

@@ -32,11 +32,35 @@ cargo build --release         # normal build (ghost code is erased)
 - `praxis::io::from_bytes` and `praxis::stream` call these functions.
   The decoding of group elements (arkworks) stays outside Verus.
 
+## The QAP (`qap.rs`, `qap_wit.rs`, W4)
+
+- `Qap::new(log_h, gen, N, n_c, nu)` checks the shape (`nu = 2^s`, `n_c > 0`, `log_h = ceil(log2 D) <= 28`),
+  checks that `gen` is a primitive `2^log_h`-th root, and builds the blocks, `rho`, `Z(rho)`, and the coset
+  shift `g = 5` (it checks `g^{|H|} != 1`). `wf()` holds for the result.
+- `lemma_rust_points_admissible` (`math/qap_pts.rs`): for every shape with `nu = 2^s`, `n_c > 0`,
+  `F_t <= nu - 1`, and a generator `h` of `H` with `|H| = 2^ceil(log2 D)`,
+  `admissible(p, rust_row_points(p, h, s))`. `lemma_qap_valid`: `valid_qap(sp, spec_qap(s), s)`.
+- `z_p`, `z0`, `z`, `l_rho`: values of `Z_P`, `Z0`, `Z`, `L_rho` of `spec_qap(s)` at a point (via blocks).
+- `lagrange_at(tau)`: `L_k(tau)` for every position, with one batch inversion (`batch_inverse`, Montgomery's trick).
+- `ab_at(get, sys, tau)`: `a[i] == A_i(tau)`, `b[i] == B_i(tau)` for the interpolants of `to_qap`.
+  `get(t)` gives constraint `t` (`gives(get, sys, ...)`), so the system streams.
+- `witness_values`, `witness_polys(get, sys, w)`: `Some` exactly when `w` is a witness of a system in shape;
+  then `honest_quotient` (Equation (4)) holds. The proof counts roots on `[0, D - 1)` and the coset `g H`.
+- `lemma_qap_honest_criterion` (Lemma 4.7 for the honest stack): a Boolean `x` with `x_0 = 1` is a witness
+  exactly when quotients with an allowed remainder satisfy Equation (4).
+- `praxis::qap` and `praxis::domain` call these functions; `praxis::vbridge` copies the limbs of `Fr`.
+
 ## Modules
 
 - `math/ntt_spec.rs`: field laws, sums, `peval` lemmas, roots of unity, the recursive DFT `dft` (`lemma_dft_eval`, `lemma_dft_inv`), and bit reversal.
 - `ntt.rs`: `fft`, `ifft`, `coset_fft`, `coset_ifft`, `bitrev`. The root `w` must satisfy `is_root(w, k)`.
 - `domain.rs`: `Domain` (the caller supplies the root `h`), `blocks`, `vanishing_eval`, `vanishing_coeffs`, `eval_on_block`, `interp_on_block`, `interpolate_prefix`, `evaluate_prefix`, `mul_binomial`.
+- `math/interp.rs`: products, `peval` of products and of `vanish`, division by `X - a`, root counting,
+  factoring, linear combinations, uniqueness and existence of interpolants, sums in bit-reversed order.
+- `math/qap_pts.rs`: products over positions and blocks, the maps between Lean indices and Rust positions, admissibility.
+- `math/qap_vals.rs`: `Z0`, `Z` as products, the Lagrange polynomials, the table of `A_i`, `B_i` in position order.
+- `qap.rs`: the exec QAP (`Qap`, sparse constraints `VConstraint`, `ab_at`, `witness_values`).
+- `qap_wit.rs`: `witness_polys` and the proofs of Equation (4) and Lemma 4.7.
 - `examples/ntt_speed.rs`: times `fft` and `ifft` on `2^20` elements.
 
 ## Trusted items

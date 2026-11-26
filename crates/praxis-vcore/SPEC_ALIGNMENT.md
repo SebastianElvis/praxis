@@ -159,7 +159,7 @@ Conventions:
 | `honest_quotient`, `honest_quot` | `HonestQuotient`, `honestQuot` (QAP.lean) | Eq. (4) | `Qap::witness_polys` | Rust returns `NotWitness` if no quotient exists; Lean takes zeros (D12). |
 | `bitrev`, `rust_elem` | — | bit-reversed `H` (Sec. 4.4) | `domain::bitrev`, `BitRevDomain::elem` | D3 |
 | `rust_role` | — | — | `pos_prod(t, f)`, `pos_prod(t, F_t)` | D3 |
-| `rust_row_points`, `is_domain_gen` | an instance of `RowPoints` | — | `Qap::new`, `BitRevDomain::new` | D3 |
+| `rust_row_points`, `is_domain_gen` | an instance of `RowPoints` | — | `Qap::new`, `BitRevDomain::new` | D3 (closed: `lemma_rust_points_admissible`) |
 
 ## `spec/enc.rs`: the exponents of `Enc`
 
@@ -243,10 +243,11 @@ Each item states the difference, the side that should change, and why.
    Rust position `t nu + f` holds `delta_t mu^(bitrev_s(f))`, with
    `delta_t = h^(bitrev_(L-s)(t))` and `mu = h^(2^(L-s))`. So Rust is the
    Lean instance `rust_row_points` with `place_t(j) = rust_role(F_t, bitrev_s(j))`.
-   **Change neither code; the spec closes it.** A later milestone proves
-   `admissible(rust_row_points(...))` (from `bitrev` being a bijection and
-   `h` of order `|H|`) and that the point at Rust position `t nu + bitrev_s(j)`
-   is `gate_point(t, j)`.
+   **Change neither code; the spec closes it.** Closed in W4:
+   `lemma_rust_points_admissible` (`math/qap_pts.rs`) proves
+   `admissible(rust_row_points(...))`, and `lemma_point_seq` proves that the
+   point at Rust position `lean_pos(k)` is the Lean point `k` (for a gate,
+   position `t nu + bitrev_s(j)` holds `gate_point(t, j)`).
 
 4. **Search cap.** Rust searches `|t| <= min(B, ceil(10 g sqrt(N+4)))`
    (`search_cap`); Lean's `findT` scans all of `[-B, B]`. The paper allows a
