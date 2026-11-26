@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+env:
+  VERUS_RELEASE: release/0.2026.11.22.1ce6a59
+  VERUS_ASSET: verus-0.2026.11.22.1ce6a59-x86-linux.zip
+
+jobs:
+  verify:
+    name: Verus proofs (praxis-vcore)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.100.0 for Verus
+        run: rustup toolchain install 1.100.0 --profile minimal -c rustc-dev,llvm-tools
+      - name: Install Verus
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$VERUS_RELEASE" -R verus-lang/verus -p "$VERUS_ASSET" -D /tmp/verus
+          unzip -q /tmp/verus/"$VERUS_ASSET" -d /tmp/verus
+          echo "$(ls -d /tmp/verus/verus-*/)" >> "$GITHUB_PATH"
+      - name: Verify
+        working-directory: crates/praxis-vcore
+        run: cargo verus verify
+
+  test:
+    name: Tests of the trusted base
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --workspace
