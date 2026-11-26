@@ -42,5 +42,12 @@ cargo build --release         # normal build (ghost code is erased)
 
 | Function | File | Milestone that proves it |
 |---|---|---|
-| `add_mod`, `sub_mod`, `reduce_once`, `mont_mul` | `field/limbs.rs` | W2 |
-| `zero`, `one`, `from_u64`, `add`, `sub`, `neg`, `mul`, `pow`, `lemma_v_inj` | `field/fr.rs`, `field/fq.rs` | W2 |
+| (none) | | |
+
+W2 proved every body in `field/`:
+
+- `field/limbs.rs`: `add_mod`, `sub_mod`, `reduce_once`, and `mont_mul` (CIOS).
+  The invariant of the outer loop of `mont_mul` is `2^{64 i} t == a (b mod 2^{64 i}) + K m` and `t < 2m`.
+- `field/fr.rs`, `field/fq.rs`: all field operations. `pow` uses the invariant `acc == a^(bits of e above the next bit)`.
+- `field/recode.rs`: `recode` gives signed digits in `[-8, 8]` with `sum_i d_i 16^i == lval(l)`.
+- `math/powlemmas.rs`: general lemmas on `a^e mod m` and on the bits of a limb.

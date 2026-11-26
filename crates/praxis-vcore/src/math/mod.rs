@@ -5,3 +5,4 @@
 pub mod le;
 pub mod modq;
 pub mod poly;
+pub mod powlemmas;
