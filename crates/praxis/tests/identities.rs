@@ -115,9 +115,7 @@ fn key_weight_is_one_at_zero_matrix() {
     let ext = Ext::new(p.n, p.c0, p.omega);
     let grid = Grid::new(&p);
     let mut m = Matrix::from_seed(b"zero", &p);
-    for e in m.entries.iter_mut() {
-        e.iter_mut().for_each(|x| *x = Fr::zero());
-    }
+    m.zero_entries();
     let w: Vec<bool> = (0..10).map(|i| i % 3 == 0).collect();
     let z = m.forms_eval_bool(&w);
     let (u, v) = weights(&ext, &z);
