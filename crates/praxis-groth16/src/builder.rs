@@ -233,31 +233,23 @@ fn add_into(acc: &mut [u64], v: &[u64]) {
     assert_eq!(carry, 0, "accumulator overflow");
 }
 
+/// `x < 2^384` as three little-endian `u128` limbs.
+fn limbs3(x: &BigUint) -> (u128, u128, u128) {
+    let d = x.to_u64_digits();
+    assert!(d.len() <= 6, "accumulator bound");
+    let l = |i: usize| d.get(i).copied().unwrap_or(0) as u128;
+    (l(0) | l(1) << 64, l(2) | l(3) << 64, l(4) | l(5) << 64)
+}
+
 fn limbs_to_big(s: &[u64]) -> BigUint {
     BigUint::new(s.iter().flat_map(|&x| [x as u32, (x >> 32) as u32]).collect())
 }
 
 /// Shifts, `mu` and `J` of a group, or `None` if the bounds fail.
-/// Members are `(Lambda, em)` of each relation.
+/// Members are `(Lambda, em)` of each relation. The Verus-verified checker
+/// computes them. `Some` gives the hypotheses of Lemma 1 (`DESIGN.md`).
 fn group_params(members: &[(u128, u128)]) -> Option<(Vec<u32>, u32, u32)> {
-    let mut shifts = Vec::new();
-    let mut s = 0u32;
-    let mut pmax = BigUint::zero();
-    let mut em = BigUint::zero();
-    for &(lam, e) in members {
-        shifts.push(s);
-        pmax += BigUint::from(lam) << s;
-        em += e;
-        s += bits_of(&BigUint::from(lam));
-    }
-    // 2^mu > 2 P_max.
-    let mu = bits_of(&(&pmax << 1u32)).max(1);
-    let m = BigUint::from(1u32) << mu;
-    let gmax = &em * (&m - 1u32);
-    let j_len = bits_of(&(&gmax >> mu)).max(1);
-    let jm = ((BigUint::from(1u32) << j_len) - 1u32) * &m;
-    let q = q_big();
-    (gmax < q && jm < q && gmax.bits() < 500).then_some((shifts, mu, j_len))
+    praxis_vcore::groth16::bounds::group_params(members)
 }
 
 /// The BQS: all relations, groups, raw constraints, and the bit layout.
@@ -775,14 +767,13 @@ impl Builder {
         let k_len = bits_of(&(&smax / &p)).max(1);
         assert!(k_len < 64, "carry k too long");
         em += k_len;
+        // |E| <= E_abs = max(S_max, (2^K - 1) p), so a multiple E = l q has
+        // |l| <= Lambda = floor(E_abs / q). The verified checker asserts
+        // E_abs < (Lambda + 1) q and S_max < 2^K p.
         let kp_max = ((BigUint::from(1u32) << k_len) - 1u32) * &p;
-        // |E| <= E_abs, so a multiple E = l q has |l| <= floor(E_abs / q).
-        let e_abs = smax.clone().max(kp_max);
-        let lam = &e_abs / &qq;
-        assert!(lam.bits() < 120 && em.bits() < 120, "bound too large");
-        assert!(smax.bits() < 500, "accumulator bound");
-        let lam = u128::try_from(lam).unwrap();
-        let em = u128::try_from(em).unwrap();
+        let lam = u128::try_from(smax.clone().max(kp_max) / &qq).expect("bound too large");
+        assert!(praxis_vcore::groth16::bounds::rel_bound_ok(limbs3(&smax), k_len, lam), "relation bounds");
+        let em = u128::try_from(em).expect("bound too large");
 
         let k_start = self.alloc_bits(k_len);
         let idx = self.rels.len() as u32;
@@ -846,5 +837,62 @@ impl Builder {
         let mr = c.raw.iter().map(|r| r.products.len()).max().unwrap_or(1);
         c.max_products = mp.max(mg).max(mr);
         (c, Witness { vals: self.vals, bitvals: self.bitvals })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{Rng, SeedableRng};
+
+    /// The old `num-bigint` version of `group_params`.
+    fn group_params_big(members: &[(u128, u128)]) -> Option<(Vec<u32>, u32, u32)> {
+        let (mut shifts, mut s, mut pmax, mut em) = (Vec::new(), 0u32, BigUint::zero(), BigUint::zero());
+        for &(lam, e) in members {
+            shifts.push(s);
+            pmax += BigUint::from(lam) << s;
+            em += e;
+            s += bits_of(&BigUint::from(lam));
+        }
+        let mu = bits_of(&(&pmax << 1u32)).max(1);
+        let m = BigUint::from(1u32) << mu;
+        let gmax = &em * (&m - 1u32);
+        let j_len = bits_of(&(&gmax >> mu)).max(1);
+        let jm = ((BigUint::from(1u32) << j_len) - 1u32) * &m;
+        let q = q_big();
+        (gmax < q && jm < q).then_some((shifts, mu, j_len))
+    }
+
+    #[test]
+    fn verified_group_params_match_bigint() {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(7);
+        let mut some = 0;
+        for _ in 0..20_000 {
+            let n = rng.gen_range(0..12);
+            let lb = rng.gen_range(0..64);
+            let eb = rng.gen_range(1..120);
+            let m: Vec<(u128, u128)> =
+                (0..n).map(|_| (rng.gen::<u128>() >> (128 - lb).min(127), rng.gen::<u128>() >> (128 - eb))).collect();
+            let r = group_params(&m);
+            assert_eq!(r, group_params_big(&m), "{m:?}");
+            some += r.is_some() as u32;
+        }
+        // Both outcomes occur.
+        assert!(some > 1000 && some < 19_000, "{some}");
+    }
+
+    #[test]
+    fn verified_rel_bound_is_tight() {
+        use praxis_vcore::groth16::bounds::rel_bound_ok;
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(8);
+        let (p, q) = (p_big(), q_big());
+        for _ in 0..2_000 {
+            let smax = BigUint::from(rng.gen::<u128>()) << rng.gen_range(0..190u32);
+            let k_len = bits_of(&(&smax / &p)).max(1);
+            let e_abs = smax.clone().max(((BigUint::from(1u32) << k_len) - 1u32) * &p);
+            let lam = u128::try_from(&e_abs / &q).unwrap();
+            assert!(rel_bound_ok(limbs3(&smax), k_len, lam));
+            assert!(lam == 0 || !rel_bound_ok(limbs3(&smax), k_len, lam - 1));
+        }
     }
 }

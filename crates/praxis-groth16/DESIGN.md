@@ -73,7 +73,8 @@ The group constraint replaces each constant `c` of relation `i` by
 the constraint reads `G - j M = 0` in `F_q`. Products of different
 relations with the same left limb share one BQS product.
 
-Bounds (the builder asserts each one, in `group_params` and `enforce`):
+Bounds (the builder checks each one with the Verus-verified checkers
+`group_params` and `rel_bound_ok` of `praxis-vcore`, see section 9):
 
 - (B1) `0 <= G <= G_max := em (M - 1)`, where `em` counts all terms of
   the group (each residue is at most `M - 1`).
@@ -311,4 +312,48 @@ removes terms.
   arkworks), `#E'(F_p2) = r (2p - r)`, and `FE . f` is the arkworks
   pairing. Tests check each fact numerically. The code asserts the
   integer facts (`r | lambda`, `gcd(N, n2) = r`, `gcd(lambda, h_Q) = 1`,
-  `n2` odd, `6x^2 = p - r`, and every carry bound).
+  `n2` odd, `6x^2 = p - r`, and every carry bound). Verus also checks
+  these facts and Lemma 1 (section 9).
+
+## 9. Machine-checked parts
+
+Verus checks these parts (`crates/praxis-vcore/src/groth16/`, no
+`external_body`, no new axiom):
+
+- `exact.rs`, Lemma 1 over `int`. `lemma_rel_carry` (2.3): `q | E`,
+  `|E| <= E_abs` and `E_abs < (Lambda + 1) q` give `E = l q` with
+  `|l| <= Lambda`. `lemma_group_exact` (2.4): the hypotheses of the
+  proof above give every `E_i = 0`. `lemma_rel_holds`: `E = 0` and
+  `S = R (mod p)` give `R = 0 (mod p)`. The proof needs only `|P| < M`;
+  `M > 2 P_max` is stronger.
+- `bounds.rs`, exec checkers that the builder calls (it panics if a
+  check fails). `group_params` computes `s_i`, `mu` and `J` as before
+  and returns `Some` only if the hypotheses of Lemma 1 hold
+  (`group_ok`); it also proves `G_max / M < 2^J`. `rel_bound_ok` checks
+  `E_abs < (Lambda + 1) q` and `S_max < 2^K p`. A test compares
+  `group_params` with the old `num-bigint` code.
+- `algebra.rs`, in a model of the tower over `int` (relations mod `p`):
+  `u^2 = -1` and the ring laws of `F_p2`; the conjugate is
+  multiplicative and `p = 3 (mod 4)`; commutativity and bilinearity of
+  `F_p6` and `x (v y) = v (x y)`; the class product, square (with
+  `t != 0`), line pair and inverse identities of 3.1, and their
+  degenerate cases (`t1^2 = v`, `ba^2 v = 1`); in
+  `Z[psi]/(psi^2 - t psi + p)` the formulas for `psi^3`, `a`, `b` and
+  `N` of section 4; by `compute` on the BN254 constants:
+  `t - 1 = 6x^2`, `n2` odd, `gcd(N, n2) = r`, `r | lambda`,
+  `r | p^6 + 1`, `gcd(lambda, (p^6 + 1) / r) = 1`; a common divisor of
+  `N` and `n2` divides `r`.
+
+These parts stay paper arguments (tests check some of them):
+
+- The builder code matches the integer forms: `S = R (mod p)` and
+  `0 <= S <= S_max` (2.2), `G = sum_i 2^(s_i) E_i (mod M)` and (B1)
+  `0 <= G <= em (M - 1)` (the residues of `group_constraint`).
+- The multiplication tensors of `consts.rs` (from arkworks) equal the
+  model of the tower, and each gadget enforces the relation of 3.1.
+- `v` is not a square in `F_p6`; `p` and `r` are prime.
+- `psi` is an endomorphism of `E'` with `psi^2 - t psi + p = 0`, and
+  `#E'(F_p2) = r (2p - r)`.
+- The Miller loop with these lines and `FE` give the pairing, the
+  Frobenius class maps, and the residue argument of 3.5 past its
+  integer facts.

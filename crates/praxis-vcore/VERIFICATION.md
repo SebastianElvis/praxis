@@ -20,6 +20,14 @@ cargo build --release         # normal build (ghost code is erased)
   Milestones remove them; the goal is that only the trusted base keeps them.
 - `axiom fn` marks a trusted fact. Every one is listed below.
 
+## Modules
+
+- `math`, `field`: arithmetic mod q and mod p.
+- `groth16`: Lemma 1 of `praxis-groth16/DESIGN.md` (`exact.rs`), the exec
+  bound checkers that the Groth16 builder calls (`bounds.rs`), and the gadget
+  identities and group facts (`algebra.rs`). DESIGN.md section 9 lists what
+  stays a paper argument.
+
 ## Trusted items
 
 | Item | File | Why trusted |
