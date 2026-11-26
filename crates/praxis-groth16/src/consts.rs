@@ -5,7 +5,7 @@
 //! index `6a + 2b + c` is `c_a.c_b.c_c` of `Fq12 { c0, c1 }`.
 
 use ark_bn254::{Fq, Fq12, Fq2, Fq6, Fr};
-use ark_ff::{BigInt, Field, One, PrimeField, Zero};
+use ark_ff::{Field, One, PrimeField, Zero};
 use num_bigint::BigUint;
 use std::sync::OnceLock;
 
@@ -31,16 +31,6 @@ pub fn fq_big(x: Fq) -> BigUint {
 }
 pub fn fq_from_big(x: &BigUint) -> Fq {
     Fq::from(x.clone())
-}
-
-/// An integer `v < p` as an element of `F_q`.
-pub fn fr_of_int(v: &BigInt<4>) -> Fr {
-    let mut v = *v;
-    if v >= Fr::MODULUS {
-        use ark_ff::BigInteger;
-        v.sub_with_borrow(&Fr::MODULUS);
-    }
-    Fr::from_bigint(v).expect("value below q")
 }
 
 pub fn fq12_to(x: &Fq12) -> [Fq; 12] {
@@ -86,6 +76,12 @@ impl Algebra {
         }
         Self { dim, by_k }
     }
+    /// The algebra of a Verus-verified table (`praxis_vcore::groth16::tower`):
+    /// row `k` lists `(i, j, m)`, and `m x_i y_j` adds to coordinate `k`.
+    fn from_table(t: Vec<Vec<(usize, usize, i64)>>) -> Self {
+        let by_k: Vec<Vec<(usize, usize, Fq)>> = t.into_iter().map(|r| r.into_iter().map(|(i, j, m)| (i, j, Fq::from(m))).collect()).collect();
+        Self { dim: by_k.len(), by_k }
+    }
     /// The product of two coordinate vectors.
     pub fn mul_vals(&self, x: &[Fq], y: &[Fq]) -> Vec<Fq> {
         self.by_k.iter().map(|t| t.iter().map(|&(i, j, m)| m * x[i] * y[j]).sum()).collect()
@@ -99,10 +95,7 @@ pub fn fp() -> &'static Algebra {
 
 pub fn fp2() -> &'static Algebra {
     static A: OnceLock<Algebra> = OnceLock::new();
-    A.get_or_init(|| {
-        let e = |i: usize| if i == 0 { Fq2::new(1u64.into(), 0u64.into()) } else { Fq2::new(0u64.into(), 1u64.into()) };
-        Algebra::from_mul(2, |i, j| fq2_to(&(e(i) * e(j))).to_vec())
-    })
+    A.get_or_init(|| Algebra::from_table(praxis_vcore::groth16::tower::fp2_table()))
 }
 
 /// The unit vector `e_i` of `F_p12`.
@@ -207,7 +200,7 @@ pub fn fq6_unit(i: usize) -> Fq6 {
 /// `F_p6 = F_p2[v]/(v^3 - xi)`, coordinate `2b + c` is `c_b.c_c`.
 pub fn fp6() -> &'static Algebra {
     static A: OnceLock<Algebra> = OnceLock::new();
-    A.get_or_init(|| Algebra::from_mul(6, |i, j| fq6_to(&(fq6_unit(i) * fq6_unit(j))).to_vec()))
+    A.get_or_init(|| Algebra::from_table(praxis_vcore::groth16::tower::fp6_table()))
 }
 
 /// The matrix of an `F_p`-linear map on `F_p6` (same layout as [`LinMap`]).
@@ -236,4 +229,17 @@ pub fn frobenius_class(k: usize) -> &'static LinMap {
             })
             .collect()
     })[k]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The verified tables equal the tables of the arkworks tower.
+    #[test]
+    fn verified_tables_match_arkworks() {
+        let e = |i: usize| if i == 0 { Fq2::one() } else { Fq2::new(Fq::zero(), Fq::one()) };
+        assert_eq!(Algebra::from_mul(2, |i, j| fq2_to(&(e(i) * e(j))).to_vec()).by_k, fp2().by_k);
+        assert_eq!(Algebra::from_mul(6, |i, j| fq6_to(&(fq6_unit(i) * fq6_unit(j))).to_vec()).by_k, fp6().by_k);
+    }
 }

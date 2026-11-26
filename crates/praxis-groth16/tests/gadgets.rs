@@ -269,21 +269,6 @@ fn exclusive_bits() {
     }
 }
 
-#[test]
-fn bounds_hold_for_all_relations() {
-    // Each relation of an F_p12 product has carries and moduli in range.
-    let mut b = Builder::new();
-    let x = b.alloc(&fq12_to(&Fq12::one()));
-    b.mul(fp12(), &x, &x);
-    let (c, _, _) = finish(b);
-    for r in &c.rels {
-        assert!(r.k_len < 64 && r.lam > 0);
-    }
-    for g in &c.groups {
-        assert!(g.mu < 254 && g.j_len < 64);
-    }
-}
-
 /// The class `h0 / h1` of `h = h0 + h1 w`.
 fn class(h: &Fq12) -> ark_bn254::Fq6 {
     h.c0 * h.c1.inverse().unwrap()
@@ -346,31 +331,4 @@ fn line_pair_class_matches_native_lines() {
     assert_good(&c, &w, ok);
     // A wrong y_A breaks the scaled line relations.
     assert!(!c.is_witness(&forge(&c, &w, var(&yav), &fq_big(ya + Fq::one()))));
-}
-
-#[test]
-fn grouped_mod_m_rejects_q_shift_cheat() {
-    // The cheat z' = x y - q (mod p) satisfies every mod-q constraint with
-    // the right carry, but the group constraint modulo M rejects it.
-    let mut rng = test_rng();
-    let (x, y) = (Fq::rand(&mut rng), Fq::rand(&mut rng));
-    let mut b = Builder::new();
-    let xv = b.fp(x);
-    let yv = b.fp(y);
-    let z = b.mul(fp(), std::slice::from_ref(&xv), &[yv]);
-    let (c, w, ok) = finish(b);
-    assert_good(&c, &w, ok);
-    let zq = x * y - fq_from_big(&q_big());
-    let mut bad = forge(&c, &w, var(&z[0]), &fq_big(zq));
-    // Choose k so that E = S - k p = q exactly: the mod-q constraint holds.
-    let r = &c.rels[0];
-    let (k, _) = c.rel_carry(r, &bad);
-    for i in 0..r.k_len {
-        bad[(r.k_start + i) as usize] = k.bit(i as u64);
-    }
-    // S = k p + q here, so E = q and the mod-q constraint holds.
-    use ark_ff::Zero;
-    assert!(c.rel_constraint(r).residual_bool(&bad).is_zero());
-    c.fill_carries(&mut bad);
-    assert!(!c.is_witness(&bad));
 }

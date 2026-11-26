@@ -5,7 +5,20 @@
 //! - `bounds`: an exec checker of the group bounds. The builder calls it.
 //! - `algebra`: the algebraic identities of the gadgets (section 3) and the
 //!   integer facts of the G2 subgroup argument (section 4).
+//! - `encode`, `encode_cons`, `encode_grp`: the exec encoder of a relation
+//!   as BQS constraints (section 2). The builder calls it.
+//! - `encode_spec`, `encode_thm`: the integers `S`, `R`, `E`, `G` and
+//!   Lemma 1 for the emitted constraints (section 9.1).
+//! - `tower`: the multiplication tables of `F_p2` and `F_p6` (section 9.2).
+//! - `gadgets`: the relations of each gadget and what they enforce.
 
 pub mod algebra;
 pub mod bounds;
+pub mod encode;
+pub mod encode_cons;
+pub mod encode_grp;
+pub mod encode_spec;
+pub mod encode_thm;
 pub mod exact;
+pub mod gadgets;
+pub mod tower;

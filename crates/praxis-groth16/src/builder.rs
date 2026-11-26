@@ -17,9 +17,13 @@
 
 use crate::consts::*;
 use ark_bn254::{Fq, Fr};
-use ark_ff::{AdditiveGroup, BigInt, BigInteger, PrimeField, Zero};
+use ark_ff::{BigInt, BigInteger, PrimeField, Zero};
 use num_bigint::BigUint;
 use praxis_bqs::{Constraint, LinComb, Product, Shape, System};
+use praxis_vcore::field::fr::Fr as VFr;
+use praxis_vcore::groth16::encode::{VAtom, VRel};
+use praxis_vcore::groth16::{encode_cons, encode_grp};
+use praxis_vcore::qap::VConstraint;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
@@ -150,25 +154,18 @@ pub struct Group {
 
 struct Tables {
     p: BigInt<4>,
-    p_mod_q: Fr,
     pow2_fq: Vec<Fq>,
-    pow2_fr: Vec<Fr>,
 }
 
 fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
     T.get_or_init(|| {
-        let mut p_mod_q = Fq::MODULUS;
-        p_mod_q.sub_with_borrow(&Fr::MODULUS);
         let two_q = Fq::from(2u64);
-        let two_r = Fr::from(2u64);
         let mut pow2_fq = vec![Fq::from(1u64)];
-        let mut pow2_fr = vec![Fr::from(1u64)];
         for _ in 1..512 {
             pow2_fq.push(*pow2_fq.last().unwrap() * two_q);
-            pow2_fr.push(*pow2_fr.last().unwrap() * two_r);
         }
-        Tables { p: Fq::MODULUS, p_mod_q: Fr::from_bigint(p_mod_q).unwrap(), pow2_fq, pow2_fr }
+        Tables { p: Fq::MODULUS, pow2_fq }
     })
 }
 
@@ -233,14 +230,6 @@ fn add_into(acc: &mut [u64], v: &[u64]) {
     assert_eq!(carry, 0, "accumulator overflow");
 }
 
-/// `x < 2^384` as three little-endian `u128` limbs.
-fn limbs3(x: &BigUint) -> (u128, u128, u128) {
-    let d = x.to_u64_digits();
-    assert!(d.len() <= 6, "accumulator bound");
-    let l = |i: usize| d.get(i).copied().unwrap_or(0) as u128;
-    (l(0) | l(1) << 64, l(2) | l(3) << 64, l(4) | l(5) << 64)
-}
-
 fn limbs_to_big(s: &[u64]) -> BigUint {
     BigUint::new(s.iter().flat_map(|&x| [x as u32, (x >> 32) as u32]).collect())
 }
@@ -250,6 +239,34 @@ fn limbs_to_big(s: &[u64]) -> BigUint {
 /// computes them. `Some` gives the hypotheses of Lemma 1 (`DESIGN.md`).
 fn group_params(members: &[(u128, u128)]) -> Option<(Vec<u32>, u32, u32)> {
     praxis_vcore::groth16::bounds::group_params(members)
+}
+
+/// The bits of an atom as a verified-encoder atom.
+fn vatom(fp_start: &[u32], a: Atom) -> VAtom {
+    match a {
+        Atom::Fp(v) => VAtom { start: fp_start[v as usize], len: NBITS as u32 },
+        Atom::Bit(b) => VAtom { start: b, len: 1 },
+    }
+}
+
+/// A relation as input of the verified encoder: atoms as bit ranges,
+/// coefficients as canonical limbs below `p`.
+fn vrel_of(fp_start: &[u32], prods: &[(Atom, Vec<(Atom, Fq)>)], lin: &[(Atom, Fq)], c: Fq, k_start: u32, k_len: u32) -> VRel {
+    let terms = |ts: &[(Atom, Fq)]| ts.iter().map(|&(a, g)| (vatom(fp_start, a), g.into_bigint().0)).collect();
+    VRel {
+        prods: prods.iter().map(|(l, rs)| (vatom(fp_start, *l), terms(rs))).collect(),
+        lin: terms(lin),
+        c: c.into_bigint().0,
+        k_start,
+        k_len,
+    }
+}
+
+/// The verified constraint as a `praxis_bqs` constraint. Both `Fr` types
+/// store the same Montgomery limbs.
+fn constraint_of(c: VConstraint) -> Constraint {
+    let lc = |v: Vec<(u32, VFr)>| LinComb(v.into_iter().map(|(i, x)| (i, Fr::new_unchecked(BigInt(x.l)))).collect());
+    Constraint { products: c.products.into_iter().map(|p| Product { a: lc(p.a), b: lc(p.b) }).collect(), c: lc(c.c) }
 }
 
 /// The BQS: all relations, groups, raw constraints, and the bit layout.
@@ -297,11 +314,6 @@ impl Circuit {
         }
     }
 
-    fn limb_comb(start: u32, len: u32) -> LinComb {
-        let t = tables();
-        LinComb((0..len).map(|i| (start + i, t.pow2_fr[i as usize])).collect())
-    }
-
     /// Call `f(index, v)` for each bit of `atom`, with `v = [g 2^(shift+s)] mod p`.
     #[inline]
     fn stream(&self, atom: Atom, g: Fq, shift: usize, mut f: impl FnMut(u32, &BigInt<4>)) {
@@ -317,52 +329,15 @@ impl Circuit {
         }
     }
 
-    /// As [`Self::stream`], but give `v mod q` as an element of `F_q`.
-    #[inline]
-    fn stream_fr(&self, atom: Atom, g: Fq, shift: usize, mut f: impl FnMut(u32, Fr)) {
-        let t = tables();
-        let (start, len) = self.atom_bits(atom);
-        let mut v = (g * t.pow2_fq[shift]).into_bigint();
-        let mut vr = fr_of_int(&v);
-        for s in 0..len {
-            f(start + s, vr);
-            v.mul2();
-            vr.double_in_place();
-            if v >= t.p {
-                v.sub_with_borrow(&t.p);
-                vr -= t.p_mod_q;
-            }
-        }
+    /// Relation `r` as input of the verified encoder.
+    pub fn vrel(&self, r: &Rel) -> VRel {
+        vrel_of(&self.fp_start, &r.prods, &r.lin, r.c, r.k_start, r.k_len)
     }
 
     /// The mod-q constraint of relation `r`: `E = S - k p = 0` in `F_q`.
+    /// The Verus-verified encoder `rel_cons` builds it (DESIGN 2.3, 9).
     pub fn rel_constraint(&self, r: &Rel) -> Constraint {
-        let t = tables();
-        let mut products = Vec::new();
-        for (left, rights) in &r.prods {
-            for (start, len, shift) in self.limbs(*left) {
-                let mut b = LinComb(Vec::new());
-                for &(ra, g) in rights {
-                    self.stream_fr(ra, g, shift, |idx, c| b.push(idx, c));
-                }
-                products.push(Product { a: Self::limb_comb(start, len), b });
-            }
-        }
-        if products.is_empty() {
-            products.push(Product::default());
-        }
-        // c(w) = -(linear terms) - constant + k p.
-        let mut c = LinComb(Vec::new());
-        for &(atom, g) in &r.lin {
-            self.stream_fr(atom, g, 0, |idx, v| c.push(idx, -v));
-        }
-        if !r.c.is_zero() {
-            c.push(0, -fr_of_int(&r.c.into_bigint()));
-        }
-        for i in 0..r.k_len {
-            c.push(r.k_start + i, t.pow2_fr[i as usize] * t.p_mod_q);
-        }
-        Constraint { products, c }
+        constraint_of(encode_cons::rel_cons(&self.vrel(r)).expect("verified encoder"))
     }
 
     /// `kappa = (-2^(shift + t) p) mod 2^mu`, the weight of carry bit `k_t`.
@@ -373,59 +348,25 @@ impl Circuit {
     }
 
     /// The mod-M constraint of a group: `sum_i 2^(s_i) E_i = 0 (mod M)`,
-    /// written with residues modulo `M` and the carry `j`.
+    /// written with residues modulo `M` and the carry `j`. The
+    /// Verus-verified encoder `group_cons` builds it (DESIGN 2.4, 9).
+    /// Products of the same left limb share one BQS product (`slots`).
     pub fn group_constraint(&self, g: &Group) -> Constraint {
-        let t = tables();
-        let mut products: Vec<Product> = Vec::new();
-        let mut index: HashMap<(Atom, usize), usize> = HashMap::new();
-        let mut c = LinComb(Vec::new());
-        for &(ri, s) in &g.rels {
+        let mut index: HashMap<(Atom, usize), u32> = HashMap::new();
+        let mut slots = Vec::new();
+        let mut rels = Vec::new();
+        for &(ri, _) in &g.rels {
             let r = &self.rels[ri as usize];
-            let keep = g.mu - s;
-            let fr = |v: &BigInt<4>| Fr::from_bigint(mask_shift(v, keep, s)).expect("below M < q");
-            for (left, rights) in &r.prods {
-                for (li, (start, len, shift)) in self.limbs(*left).into_iter().enumerate() {
-                    let pi = *index.entry((*left, li)).or_insert_with(|| {
-                        products.push(Product { a: Self::limb_comb(start, len), b: LinComb(Vec::new()) });
-                        products.len() - 1
-                    });
-                    let b = &mut products[pi].b;
-                    for &(ra, gg) in rights {
-                        self.stream(ra, gg, shift, |idx, v| {
-                            let x = fr(v);
-                            if !x.is_zero() {
-                                b.push(idx, x);
-                            }
-                        });
-                    }
+            for (left, _) in &r.prods {
+                for li in 0..self.limbs(*left).len() {
+                    let n = index.len() as u32;
+                    slots.push(*index.entry((*left, li)).or_insert(n));
                 }
             }
-            for &(atom, gg) in &r.lin {
-                self.stream(atom, gg, 0, |idx, v| {
-                    let x = fr(v);
-                    if !x.is_zero() {
-                        c.push(idx, -x);
-                    }
-                });
-            }
-            let x = fr(&r.c.into_bigint());
-            if !x.is_zero() {
-                c.push(0, -x);
-            }
-            for i in 0..r.k_len {
-                let kp = Self::kappa(s, i, g.mu);
-                if !kp.is_zero() {
-                    c.push(r.k_start + i, -Fr::from(kp));
-                }
-            }
+            rels.push(self.vrel(r));
         }
-        for u in 0..g.j_len {
-            c.push(g.j_start + u, t.pow2_fr[(u + g.mu) as usize]);
-        }
-        if products.is_empty() {
-            products.push(Product::default());
-        }
-        Constraint { products, c }
+        let shifts: Vec<u32> = g.rels.iter().map(|&(_, s)| s).collect();
+        constraint_of(encode_grp::group_cons(&rels, &shifts, g.mu, g.j_start, g.j_len, &slots).expect("verified encoder"))
     }
 
     /// The integer `sum_terms f(coefficient) * term` of relation `r` at `w`
@@ -733,49 +674,20 @@ impl Builder {
         }
         let lin: Vec<(Atom, Fq)> = q.lin.into_iter().filter(|(_, g)| !g.is_zero()).collect();
 
-        // Bounds. Every coefficient representative lies in [0, p).
-        let nb = |a: &Atom| -> u64 {
-            match a {
-                Atom::Fp(_) => NBITS as u64,
-                Atom::Bit(_) => 1,
-            }
-        };
+        // Bounds (verified, DESIGN 2.2 - 2.4): S_max = tcount (p - 1),
+        // K = bitlen(S_max / p), Lambda = floor(max(S_max, (2^K - 1) p) / q).
+        let mut vr = vrel_of(&self.fp_start, &prods, &lin, q.c, 0, 0);
+        let t = encode_cons::rel_tcount(&vr).expect("bound too large");
         let p = p_big();
-        let qq = q_big();
-        let pm1 = &p - 1u32;
-        let mut smax = BigUint::zero();
-        // `em (M - 1)` bounds a residue-side sum.
-        let mut em = BigUint::zero();
-        for (left, rights) in &prods {
-            let rb: u64 = rights.iter().map(|(r, _)| nb(r)).sum();
-            let lens: Vec<u64> = match left {
-                Atom::Fp(_) => (0..NBITS.div_ceil(LIMB)).map(|l| LIMB.min(NBITS - l * LIMB) as u64).collect(),
-                Atom::Bit(_) => vec![1],
-            };
-            for len in lens {
-                let amax = (BigUint::from(1u32) << len) - 1u32;
-                smax += &amax * rb * &pm1;
-                em += &amax * rb;
-            }
-        }
-        for (a, _) in &lin {
-            smax += nb(a) * &pm1;
-            em += nb(a);
-        }
-        smax += &pm1;
-        em += 1u32;
+        let smax = BigUint::from(t) * (&p - 1u32);
         let k_len = bits_of(&(&smax / &p)).max(1);
         assert!(k_len < 64, "carry k too long");
-        em += k_len;
-        // |E| <= E_abs = max(S_max, (2^K - 1) p), so a multiple E = l q has
-        // |l| <= Lambda = floor(E_abs / q). The verified checker asserts
-        // E_abs < (Lambda + 1) q and S_max < 2^K p.
         let kp_max = ((BigUint::from(1u32) << k_len) - 1u32) * &p;
-        let lam = u128::try_from(smax.clone().max(kp_max) / &qq).expect("bound too large");
-        assert!(praxis_vcore::groth16::bounds::rel_bound_ok(limbs3(&smax), k_len, lam), "relation bounds");
-        let em = u128::try_from(em).expect("bound too large");
-
+        let lam = u128::try_from(smax.max(kp_max) / q_big()).expect("bound too large");
         let k_start = self.alloc_bits(k_len);
+        (vr.k_start, vr.k_len) = (k_start, k_len);
+        // The checker gives E_abs < (Lambda + 1) q, S_max < 2^K p and em = tcount + K.
+        let em = encode_cons::rel_check(&vr, lam).expect("relation bounds");
         let idx = self.rels.len() as u32;
         self.rels.push(Rel { prods, lin, c: q.c, k_start, k_len, lam, em });
         if lam > 0 {
@@ -845,6 +757,15 @@ mod tests {
     use super::*;
     use rand::{Rng, SeedableRng};
 
+/// `x < 2^384` as three little-endian `u128` limbs.
+fn limbs3(x: &BigUint) -> (u128, u128, u128) {
+    let d = x.to_u64_digits();
+    assert!(d.len() <= 6, "accumulator bound");
+    let l = |i: usize| d.get(i).copied().unwrap_or(0) as u128;
+    (l(0) | l(1) << 64, l(2) | l(3) << 64, l(4) | l(5) << 64)
+}
+
+
     /// The old `num-bigint` version of `group_params`.
     fn group_params_big(members: &[(u128, u128)]) -> Option<(Vec<u32>, u32, u32)> {
         let (mut shifts, mut s, mut pmax, mut em) = (Vec::new(), 0u32, BigUint::zero(), BigUint::zero());
@@ -893,6 +814,125 @@ mod tests {
             let lam = u128::try_from(&e_abs / &q).unwrap();
             assert!(rel_bound_ok(limbs3(&smax), k_len, lam));
             assert!(lam == 0 || !rel_bound_ok(limbs3(&smax), k_len, lam - 1));
+        }
+    }
+
+    // The old `num-bigint` encoder, as an oracle for the verified encoder.
+
+    fn fr_big(x: &BigUint) -> Fr {
+        Fr::from(x.clone())
+    }
+
+    fn limb_lc(start: u32, len: u32) -> LinComb {
+        LinComb((0..len).map(|i| (start + i, Fr::from(1u64 << i))).collect())
+    }
+
+    fn old_rel(c: &Circuit, r: &Rel) -> Constraint {
+        let (p, q) = (p_big(), q_big());
+        let coef = |g: Fq, e: u32| (fq_big(g) << e) % &p;
+        let mut products = Vec::new();
+        for (left, rights) in &r.prods {
+            for (start, len, shift) in c.limbs(*left) {
+                let mut b = LinComb(Vec::new());
+                for &(ra, g) in rights {
+                    let (st, ln) = c.atom_bits(ra);
+                    (0..ln).for_each(|s| b.push(st + s, fr_big(&coef(g, shift as u32 + s))));
+                }
+                products.push(Product { a: limb_lc(start, len), b });
+            }
+        }
+        if products.is_empty() {
+            products.push(Product::default());
+        }
+        let mut cc = LinComb(Vec::new());
+        for &(atom, g) in &r.lin {
+            let (st, ln) = c.atom_bits(atom);
+            (0..ln).for_each(|s| cc.push(st + s, -fr_big(&coef(g, s))));
+        }
+        if !r.c.is_zero() {
+            cc.push(0, -fr_big(&fq_big(r.c)));
+        }
+        (0..r.k_len).for_each(|i| cc.push(r.k_start + i, fr_big(&((&p << i) % &q))));
+        Constraint { products, c: cc }
+    }
+
+    fn old_group(c: &Circuit, g: &Group) -> Constraint {
+        let p = p_big();
+        let m = BigUint::from(1u32) << g.mu;
+        let (mut products, mut index, mut cc) = (Vec::<Product>::new(), HashMap::new(), LinComb(Vec::new()));
+        for &(ri, s) in &g.rels {
+            let r = &c.rels[ri as usize];
+            let res = |gg: Fq, e: u32| (((fq_big(gg) << e) % &p) << s) % &m;
+            for (left, rights) in &r.prods {
+                for (li, (start, len, shift)) in c.limbs(*left).into_iter().enumerate() {
+                    let pi = *index.entry((*left, li)).or_insert_with(|| {
+                        products.push(Product { a: limb_lc(start, len), b: LinComb(Vec::new()) });
+                        products.len() - 1
+                    });
+                    for &(ra, gg) in rights {
+                        let (st, ln) = c.atom_bits(ra);
+                        for t in 0..ln {
+                            let x = res(gg, shift as u32 + t);
+                            if !x.is_zero() {
+                                products[pi].b.push(st + t, fr_big(&x));
+                            }
+                        }
+                    }
+                }
+            }
+            for &(atom, gg) in &r.lin {
+                let (st, ln) = c.atom_bits(atom);
+                for t in 0..ln {
+                    let x = res(gg, t);
+                    if !x.is_zero() {
+                        cc.push(st + t, -fr_big(&x));
+                    }
+                }
+            }
+            let x = res(r.c, 0);
+            if !x.is_zero() {
+                cc.push(0, -fr_big(&x));
+            }
+            for i in 0..r.k_len {
+                let kp = Circuit::kappa(s, i, g.mu);
+                if !kp.is_zero() {
+                    cc.push(r.k_start + i, -fr_big(&kp));
+                }
+            }
+        }
+        (0..g.j_len).for_each(|u| cc.push(g.j_start + u, fr_big(&(BigUint::from(1u32) << (u + g.mu)))));
+        if products.is_empty() {
+            products.push(Product::default());
+        }
+        Constraint { products, c: cc }
+    }
+
+    #[test]
+    fn verified_encoder_matches_bigint() {
+        use crate::gadgets::*;
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(9);
+        let mut f = || Fq::from(rng.gen::<u64>()) * Fq::from(rng.gen::<u128>());
+        let mut b = Builder::new();
+        let x = b.alloc(&[f(), f()]);
+        let y = b.alloc(&[f(), f()]);
+        b.mul(fp2(), &x, &y);
+        let t = b.alloc(&[f(), f(), f(), f(), f(), f()]);
+        let u = b.alloc(&[f(), f(), f(), f(), f(), f()]);
+        cls_mul(&mut b, &t, &u);
+        let bit = b.bit(true);
+        let mut q = QExpr::default();
+        q.add_prod(&bit, &x[0], f());
+        q.add_lin(&bit, f());
+        q.c = f();
+        b.enforce(q);
+        g1_on_curve(&mut b, &x[0], &x[1]);
+        let (c, _) = b.finish();
+        for r in &c.rels {
+            assert_eq!(c.rel_constraint(r), old_rel(&c, r));
+        }
+        assert!(!c.groups.is_empty());
+        for g in &c.groups {
+            assert_eq!(c.group_constraint(g), old_group(&c, g));
         }
     }
 }
