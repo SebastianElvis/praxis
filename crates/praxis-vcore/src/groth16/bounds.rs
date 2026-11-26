@@ -432,7 +432,7 @@ fn lt3(x: T3, y: T3) -> (r: bool)
 }
 
 /// `c x`, or `None` if it is `2^384` or more.
-fn mul3(c: T3, x: u128) -> (r: Option<T3>)
+pub fn mul3(c: T3, x: u128) -> (r: Option<T3>)
     ensures r matches Some(z) ==> v3(z) == v3(c) * x,
 {
     let mut acc: T3 = (0, 0, 0);
