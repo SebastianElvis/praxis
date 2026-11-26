@@ -20,6 +20,18 @@ cargo build --release         # normal build (ghost code is erased)
   Milestones remove them; the goal is that only the trusted base keeps them.
 - `axiom fn` marks a trusted fact. Every one is listed below.
 
+## Ciphertext framing (`framing.rs`, W6)
+
+- `encode(layout, values)` is the spec of the byte format: the magic, then each field
+  as `Raw` (u64 LE length + bytes), `Elems { size }` (u64 LE count + count*size bytes),
+  or `Fixed { size }` (size bytes). `math/le.rs` holds the little-endian lemmas.
+- `parse` is proved free of panics and overflow for any input.
+- Soundness: if `parse` returns `Ok(r)`, then the input equals `encode` of the payloads at `r`.
+- Completeness: `parse(encode(layout, v))` returns `Ok(ranges(layout, v))` when the counts match.
+- `write_header`, `put_len`, `is_magic`, `read_u64`, and `check_len` have specs that match `encode`.
+- `praxis::io::from_bytes` and `praxis::stream` call these functions.
+  The decoding of group elements (arkworks) stays outside Verus.
+
 ## Trusted items
 
 | Item | File | Why trusted |

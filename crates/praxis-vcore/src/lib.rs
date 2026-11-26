@@ -8,6 +8,8 @@
 //! - `math`: spec functions on mathematical integers (arithmetic mod q and
 //!   mod p, sums, polynomials) and their lemmas.
 //! - `field`: exec field elements in Montgomery form (`Fr` mod q, `Fq` mod p).
+//! - `framing`: the byte format of a ciphertext, with a parser proved
+//!   sound and complete against the spec `encode`.
 
 #![allow(non_snake_case)]
 // Spec-only imports look unused to rustc, which erases ghost code.
@@ -15,4 +17,5 @@
 #![allow(unused_variables)]
 
 pub mod field;
+pub mod framing;
 pub mod math;

@@ -681,6 +681,7 @@ dependencies = [
  "ark-serialize",
  "ark-std",
  "praxis-bqs",
+ "praxis-vcore",
  "proptest",
  "rand 0.8.8",
  "rand_chacha",

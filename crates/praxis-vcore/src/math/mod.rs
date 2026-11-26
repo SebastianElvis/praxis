@@ -2,5 +2,6 @@
 //! sums over sequences, and polynomials. Other modules add lemmas in their
 //! own files under `math/`.
 
+pub mod le;
 pub mod modq;
 pub mod poly;
