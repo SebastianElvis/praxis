@@ -23,7 +23,6 @@ use vstd::slice::*;
 
 verus! {
 
-broadcast use {vstd::seq_lib::group_to_multiset_ensures, vstd::multiset::group_multiset_axioms};
 
 /// A group of prime order q for the search. `dlog` is the exponent mod q.
 pub trait SearchGroup: Sized {
@@ -244,6 +243,9 @@ pub fn merge(a: &Vec<Entry>, b: &Vec<Entry>) -> (r: Vec<Entry>)
     requires sorted(a@), sorted(b@),
     ensures sorted(r@), r@.to_multiset() == a@.to_multiset().add(b@.to_multiset()),
 {
+    proof {
+        broadcast use {vstd::seq_lib::group_to_multiset_ensures, vstd::multiset::group_multiset_axioms};
+    }
     let mut r: Vec<Entry> = Vec::new();
     let mut i: usize = 0;
     let mut j: usize = 0;
@@ -260,6 +262,9 @@ pub fn merge(a: &Vec<Entry>, b: &Vec<Entry>) -> (r: Vec<Entry>)
                 && (j < b.len() ==> r@[k].0 <= b@[j as int].0),
         decreases a.len() + b.len() - i - j,
     {
+        proof {
+            broadcast use {vstd::seq_lib::group_to_multiset_ensures, vstd::multiset::group_multiset_axioms};
+        }
         if j == b.len() || (i < a.len() && a[i].0 <= b[j].0) {
             let x = a[i];
             proof {
@@ -300,6 +305,9 @@ pub fn merge_sort(s: &[Entry]) -> (r: Vec<Entry>)
     ensures sorted(r@), r@.to_multiset() == s@.to_multiset(),
     decreases s.len(),
 {
+    proof {
+        broadcast use {vstd::seq_lib::group_to_multiset_ensures, vstd::multiset::group_multiset_axioms};
+    }
     if s.len() <= 1 {
         return slice_to_vec(s);
     }
@@ -452,6 +460,9 @@ pub fn search<G: SearchGroup>(lambda: &G, psi: &G, key: &G::Key, bound: u128, b_
     requires lambda.wf(), psi.wf(), bound <= max_bound(), b_bar <= 0xffff_ffff,
     ensures opt_int(r) == rust_search(lambda.dlog(), psi.dlog(), bound as int),
 {
+    proof {
+        broadcast use {vstd::seq_lib::group_to_multiset_ensures, vstd::multiset::group_multiset_axioms};
+    }
     let ghost h = lambda.dlog();
     let ghost ps = psi.dlog();
     proof {
