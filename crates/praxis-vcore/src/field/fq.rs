@@ -248,4 +248,44 @@ pub fn inverse(a: &Fq) -> (r: Fq)
     r
 }
 
+/// The canonical limbs of the value (out of Montgomery form).
+pub fn to_canonical(a: &Fq) -> (r: [u64; 4])
+    requires a.wf(),
+    ensures lval(r) == a.v(),
+{
+    proof {
+        lemma_constants();
+        assert(lval([1u64, 0, 0, 0]) == 1);
+    }
+    let r = mont_mul(&a.l, &[1u64, 0, 0, 0], &MOD, INV, Ghost(rinv()));
+    proof {
+        assert(lval(a.l) * 1 * rinv() == lval(a.l) * rinv());
+    }
+    r
+}
+
+/// `a` where `mask == 0`, `b` where `mask == !0`, without a branch.
+pub fn select(a: &Fq, b: &Fq, mask: u64) -> (r: Fq)
+    requires a.wf(), b.wf(), mask == 0 || mask == 0xffff_ffff_ffff_ffffu64,
+    ensures r == (if mask == 0 { *a } else { *b }),
+{
+    Fq { l: super::ct::select_limbs(&a.l, &b.l, mask) }
+}
+
+/// `!0` if the value is zero, else `0`, without a branch.
+pub fn is_zero_mask(a: &Fq) -> (r: u64)
+    requires a.wf(),
+    ensures r == (if a.v() == 0 { 0xffff_ffff_ffff_ffffu64 } else { 0u64 }),
+{
+    let r = super::ct::mask_is_zero_limbs(&a.l);
+    proof {
+        let z = Fq { l: [0u64, 0, 0, 0] };
+        assert(lval(z.l) == 0);
+        lemma_constants();
+        lemma_v_inj(*a, z);
+        assert(z.v() == 0);
+    }
+    r
+}
+
 } // verus!

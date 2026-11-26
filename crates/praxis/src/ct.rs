@@ -4,10 +4,11 @@
 //! coins leaks the message. This module runs the same instructions and the
 //! same memory accesses for every scalar:
 //!
-//! - [`crate::ctfield`] gives `F_p` and `F_p2` arithmetic without
+//! - `praxis_vcore::field` gives verified `F_p` and `F_p2` arithmetic without
 //!   value-dependent branches (masked final subtraction, Fermat inversion).
 //! - The scalar leaves Montgomery form through the same arithmetic.
-//! - The scalar is recoded into signed 4-bit digits without branches.
+//! - The scalar is recoded into signed 4-bit digits without branches
+//!   (`praxis_vcore::field::recode::recode`, verified).
 //! - Each window reads all 9 table entries and selects one with masks.
 //! - The addition is the complete projective formula for `a = 0` curves of
 //!   Renes, Costello, and Batina (2016, Algorithm 7). It has no special
@@ -19,7 +20,8 @@
 //! uses arkworks. [`set_constant_time`] turns the mode on or off. The
 //! default is on.
 
-use crate::ctfield::{fq_from_ct, fq_to_ct, fr_canonical, mask_is_zero, CtF, CtFq, CtFq2};
+use crate::ctfield::{fq2_from_ark, fq2_to_ark, fq_from_ct, fq_to_ct, fr_canonical, mask_is_zero, CtF, CtFq, CtFq2};
+use praxis_vcore::field::recode::recode;
 use ark_bn254::{Fr, G1Affine, G1Projective, G2Affine, G2Projective};
 use ark_ec::short_weierstrass::SWCurveConfig;
 use ark_ec::{AffineRepr, CurveGroup, PrimeGroup};
@@ -102,22 +104,6 @@ impl<F: CtF> Hom<F> {
     }
 }
 
-/// Branch-free signed recoding: digits in `[-8, 8]` with `k = sum d_i 16^i`.
-fn recode(limbs: &[u64; 4]) -> [i8; N_WIN] {
-    let mut out = [0i8; N_WIN];
-    let mut carry: i32 = 0;
-    for (i, o) in out.iter_mut().enumerate().take(N_WIN - 1) {
-        let bit = i * W;
-        let nib = ((limbs[bit / 64] >> (bit % 64)) & 0xF) as i32;
-        let v = nib + carry; // 0..=16
-        let c = (v + 8) >> 4; // 1 if v >= 8
-        *o = (v - (c << 4)) as i8;
-        carry = c;
-    }
-    out[N_WIN - 1] = carry as i8;
-    out
-}
-
 /// The curve-specific data of the constant-time multiplication.
 struct Curve<F: CtF> {
     b3: F,
@@ -157,17 +143,17 @@ fn g1_curve() -> &'static Curve<CtFq> {
     C.get_or_init(|| {
         let b = fq_to_ct(&ark_bn254::g1::Config::COEFF_B);
         let b3 = b.add(&b).add(&b);
-        build::<G1Projective, _>(b3, CtFq::one(), |p: &G1Affine| (fq_to_ct(&p.x), fq_to_ct(&p.y)))
+        build::<G1Projective, _>(b3, <CtFq as CtF>::one(), |p: &G1Affine| (fq_to_ct(&p.x), fq_to_ct(&p.y)))
     })
 }
 
 fn g2_curve() -> &'static Curve<CtFq2> {
     static C: OnceLock<Curve<CtFq2>> = OnceLock::new();
     C.get_or_init(|| {
-        let b = CtFq2::from_ark(&ark_bn254::g2::Config::COEFF_B);
+        let b = fq2_from_ark(&ark_bn254::g2::Config::COEFF_B);
         let b3 = b.add(&b).add(&b);
-        let one = CtFq2 { c0: CtFq::one(), c1: CtFq::zero() };
-        build::<G2Projective, _>(b3, one, |p: &G2Affine| (CtFq2::from_ark(&p.x), CtFq2::from_ark(&p.y)))
+        let one = <CtFq2 as CtF>::one();
+        build::<G2Projective, _>(b3, one, |p: &G2Affine| (fq2_from_ark(&p.x), fq2_from_ark(&p.y)))
     })
 }
 
@@ -243,7 +229,7 @@ pub fn g2_gen_muls_ct(scalars: &[Fr]) -> Vec<G2Affine> {
         if *z == !0 {
             G2Affine::identity()
         } else {
-            G2Affine::new_unchecked(x.to_ark(), y.to_ark())
+            G2Affine::new_unchecked(fq2_to_ark(x), fq2_to_ark(y))
         }
     })
 }
@@ -264,21 +250,6 @@ mod tests {
         for (i, x) in s.iter().enumerate() {
             assert_eq!(g1[i], (G1Projective::generator() * x).into_affine());
             assert_eq!(g2[i], (G2Projective::generator() * x).into_affine());
-        }
-    }
-
-    #[test]
-    fn recode_roundtrip() {
-        let mut rng = test_rng();
-        for _ in 0..200 {
-            let s = Fr::rand(&mut rng);
-            let d = recode(&fr_canonical(&s));
-            assert!(d.iter().all(|x| (-8..=8).contains(x)));
-            let mut acc = Fr::zero();
-            for x in d.iter().rev() {
-                acc = acc * Fr::from(16u64) + if *x < 0 { -Fr::from((-*x) as u64) } else { Fr::from(*x as u64) };
-            }
-            assert_eq!(acc, s);
         }
     }
 

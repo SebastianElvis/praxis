@@ -4,7 +4,9 @@
 //! arkworks `ark_bn254::Fr` and `ark_bn254::Fq` (same modulus, same
 //! `R = 2^256`), so the `praxis` crate converts without arithmetic.
 
+pub mod ct;
 pub mod fq;
+pub mod fq2;
 pub mod fr;
 pub mod limbs;
 pub mod recode;
