@@ -211,7 +211,7 @@ pub open spec fn abs(t: int) -> int {
 
 /// Rust's `Dec` up to `H_key`: as `dec_key_exp`, with `rust_search` up to
 /// the cap. Rust: `decrypt_from` (Lines 8 to 11). The Rust `comb` gives the
-/// same `Lambda` and `Psi` by bilinearity (to prove in a later milestone).
+/// same `Lambda` and `Psi` by bilinearity (`proofs::comb::theorem_rust_comb`).
 pub open spec fn rust_dec_key_exp(p: SpecParams, dm: SpecQap, v: Forms, ct: ExpCt, x: Seq<int>, cap: int) -> Option<int> {
     let wk = w_key_of(p, v, x);
     if wk % Q() == 0 {

@@ -76,6 +76,8 @@ cargo build --release         # normal build (ghost code is erased)
 - `qap.rs`: the exec QAP (`Qap`, sparse constraints `VConstraint`, `ab_at`, `witness_values`).
 - `qap_wit.rs`: `witness_polys` and the proofs of Equation (4) and Lemma 4.7.
 - `examples/ntt_speed.rs`: times `fft` and `ifft` on `2^20` elements.
+- `e2e.rs`: `enc_exponents`, `dec_exponents`, and `roundtrip` over the exponent model (W6).
+- `proofs/full.rs`, `proofs/canc.rs`, `proofs/quniq.rs`, `proofs/comb*.rs`: the closing proofs of W6.
 
 ## Modules
 
@@ -111,7 +113,7 @@ The `Enc` ensures hold for every QAP `dm` and forms `v` with `EncAlg::ok(dm, v)`
 | `weights(z, n, c0, omega)` | `(rust_u, rust_v)` and `(u_elem, v_elem)` of `z` |
 | `xi(grid, u, v)` | `rust_xi(p, u, v)` |
 | `grid_sums`, `z_shifts` | `cu, cv, cu1, cv1, cu2`; `z_circ, z_minus, z_plus` |
-| `cancellation(prm, xi, z)` | `Some` exactly when `cancel_exact`; then `x0[a] == x0(a + 1)`, `cross[i] == x_cross(i)` |
+| `cancellation(prm, xi, z)` | `Some` exactly when `cancel_exact`; `Some` for the weights of `z`; then `x0[a] == x0(a + 1)`, `cross[i] == x_cross(i)` |
 | `sample_r(r_raw, r_star, n_vars, g)` | `rust_sample_r(p, r_star, r_raw)` (and the draws meet `rust_draws_wf`) |
 | `center(n_vars, g, wt)` | `rust_center(p, wt)` |
 | `subst_points` | `omega^(m-1) ups`, `-ups`, `-omega ups` (the points of `leg_mask`) |
@@ -129,11 +131,78 @@ The `Enc` ensures hold for every QAP `dm` and forms `v` with `EncAlg::ok(dm, v)`
 increasing bijection from `i >= 0` onto the `k >= 1` with `nu` not dividing `k`, with inverse
 `k - k / nu - 1` (`rem_index`).
 
-`cancellation` returns `None` exactly when a division by `P(T)` is not exact. The proof that
-`cancel_exact` holds for the weights of every `z` (Lemma 5.4) is not done here.
+`cancellation` returns `None` exactly when a division by `P(T)` is not exact. For valid
+parameters and the weights `xi` of `z`, it returns `Some` (its second ensures; the proof is
+`proofs::canc::lemma_cancellation_some`, see below).
 
 `praxis::weights` and the scalar parts of `praxis::scheme` call these functions
 (`praxis::vbridge` copies the Montgomery limbs). The ciphertext bytes are unchanged.
+
+## Main theorem (`e2e.rs`, W6)
+
+`e2e::roundtrip` is the machine-checked statement that the Rust algorithm is correct.
+It runs `enc_exponents` and then `dec_exponents` over the exponent model.
+A group element is its exponent, a scalar multiplication is a product, and a pairing is a product.
+Both functions compose the verified pieces as `crates/praxis/src/scheme.rs` does:
+`Qap::ab_at`, `l_rho`, `z`, `z0`, `witness_polys` (W4); `forms_subst`, `forms_eval_bool` (W3a);
+`subst_points`, `EncAlg` and its builders, `weights`, `xi`, `cancellation`, `b_w_scalars`,
+`f_leg_scalars`, `chunk`, `rem_chunk`, `center` (W5); `cap::search_cap`; and `search::search`
+on `ClearElem`. `Comb` is Rust's factored form (`F^leg_w`, `H^leg_w`, `P_j`, `Y_w`).
+All coins are inputs. The module is not used by `praxis`.
+
+```rust
+pub fn roundtrip<F: Fn(usize) -> VConstraint>(prm: &Prm, q: &Qap, get: &F, Ghost(sys): Ghost<SpecSystem>,
+    mat: &Matrix, Ghost(a): Ghost<FormMat>, c: EncCoins, w: &Vec<bool>) -> (r: (Fr, Option<Fr>))
+    requires
+        inst_ok(*prm, *q, *mat, a), gives(get, sys, q.n_c as nat, (q.n_vars + 1) as nat), c.wf(prm.n_vars + 1),
+        lean_valid(prm.sp()), beta_laws(prm.sp()), cap_fits(prm.sp()),
+        in_shape(prm.sp(), sys), is_witness(prm.sp(), sys, bvec(w@)),
+        valid_coins(prm.sp(), q.spec_qap(sys), c.sv()),
+        abs(search_target(prm.sp(), bvec(w@), c.sv().r)) <= the_cap(prm.sp()),
+        w_key_of(prm.sp(), forms_of(prm.sp(), a), bvec(w@)) % Q() != 0,
+    ensures
+        r.0.wf() && r.0.v() == kappa(prm.sp(), q.spec_qap(sys), c.sv()),
+        r.1 is Some && r.1.unwrap().v() == r.0.v(),
+```
+
+`r.0` is the `kappa` of `enc_exponents`, and `r.1` is the output of `dec_exponents`.
+The two parts also have their own statements:
+
+- `enc_exponents` returns `Some((ct, kappa))` for a system in shape and valid coins.
+  Then `ct_ok(p, ct, enc_exp(p, q.spec_qap(sys), forms_of(p, a), c.sv()))`: every element of the
+  Rust layout is the exponent of Lean's `encrypt` (Figure 9), and `kappa` is Lean's `kappa`.
+- `dec_exponents` returns `None` if `w` is not a witness. For a witness, its result equals
+  `rust_dec_key_exp(p, q.spec_qap(sys), forms_of(p, a), ect, w, the_cap(p))` for every `ect`
+  that the input ciphertext holds (`ct_ok`).
+
+### Hypotheses
+
+- `inst_ok`: `Prm::wf`, `Qap::wf`, `Matrix::wf`; the shapes `(N, n_c, nu)` of `Prm` and `Qap`
+  agree (`same_shape`); the matrix has `k`, `ell`, `d_R` of `Prm`, `n = (k + 1) d_R`,
+  `N <= ell d_R`; `rust_layout(p, a, mat.mv())` (the matrix holds the forms `a`);
+  `J Delta + 1 < 2^28` and `J' Delta' + 2 n_rem + 1 < 2^28` (the index bounds of `chunk`, `rem_chunk`).
+- `gives(get, sys, ...)`: the constraint oracle gives the constraints of the spec system `sys`.
+- `lean_valid(p)` and `beta_laws(p)`: Lean's `Params.Valid` and `BetaLaws` (`g` odd; see D13).
+- `cap_fits(p)`: `100 g^2 (N + 4) <= 2^128 - 1` (`Params::new` checks it).
+- `in_shape(p, sys)` and `is_witness(p, sys, w)`: a Boolean witness with `w_0 = 1`.
+- `valid_coins`: `tau` is no point of the QAP, the unit coins are nonzero, `eps` avoids
+  `-omega^(-2 k1)`. Rust's draw loops give these.
+- `|r(w) - c_w| <= cap`, with `cap = min(B, ceil(10 g sqrt(N + 4)))` (`the_cap`). Lemma 5.5
+  gives `|r(w) - c_w| <= B`; the cap adds the failure probability `2 exp(-800)` (paper, Section 5.2).
+- `xi_key(w) != 0`. If `xi_key(w) = 0`, `Dec` returns `None` (`theorem_correctness_full`).
+
+### Trusted base
+
+- `axiom_fermat_q`, `axiom_fermat_p` (`math/modq.rs`).
+- arkworks: the groups `G_1`, `G_2`, `G_T`, the pairing, the MSMs, the generator
+  multiplications, and the (de)serialization of group elements. The exponent model replaces them.
+- SHAKE256: `H_seed` (the matrix of the forms, as a random oracle) and `H_key`.
+- rayon: the parallel loops of `praxis`.
+- The `praxis` glue: `vbridge` copies the Montgomery limbs of `Fr`, and `scheme.rs`, `weights.rs`,
+  `qap.rs`, `domain.rs`, `ring.rs`, `io.rs`, `stream.rs`, `backend.rs` call the verified functions.
+  The glue is not verified. `e2e.rs` checks the same composition over exponents.
+- Timing: constant-time behavior is not verified.
+- The Verus toolchain and Z3.
 
 ## Correctness of the scheme (`proofs/`, W6)
 
@@ -151,9 +220,27 @@ forms of length `N + 1` (`forms_ok`; `lemma_forms_of_ok` shows it for `forms_of`
   returns `Some(kappa)` if `xi_key(x) != 0`, and `None` otherwise.
 - `theorem_correctness_rust`: `rust_dec_key_exp` returns `Some(kappa)` if
   `|r(x) - c_x| <= cap` for the cap of `is_search_cap`.
+- These four theorems take `has_quot` as a hypothesis; `proofs/full.rs` removes it.
 
-Open: `has_quot` (the quotients of Eq. (4) exist for a witness) is a hypothesis.
-It is Lemma 4.7 (QAP criterion), a later milestone.
+Closed (W6): the hypothesis `has_quot` and the cancellation.
+
+- `proofs/full.rs`: `lemma_has_quot` gives `has_quot(p, dm, x)` for every witness and every
+  valid QAP `dm` on the Rust points (`dm.pts == q.pts(s)`, `q.wf()`). It uses W4's
+  `lemma_witness_quotients`; `lemma_shape_bridge` moves the QAP predicates between
+  parameters of the same shape, and `lemma_quot_transfer` moves the quotients between
+  valid QAPs on the same points (the interpolants agree up to `peq`).
+- `theorem_correctness_full`, `theorem_correctness_full_rust`: Theorem 5.6 without `has_quot`.
+- `proofs/canc.rs`: `theorem_cancel_exact` (`cancel_exact(p, hxi(p, v, x), z_of(p, v, x))` for
+  every `x`: the Rust tie numerators `x0_num` are the scalar tie polynomials `tau` of the honest
+  stack, and the honest stack satisfies the ties). `lemma_cancellation_some` states it for
+  every `z` of length `n`. `lemma_x0_tie_quot` and `lemma_cross_poly_rust` connect Rust's
+  `x0` and `x_cross` to Lean's `tie_quot` and `cross_poly`:
+  `tie_quot(a)(e, i) = x_i x0(a)[e]`, `cross_poly(g)(e, i) = x_i x_cross(lean_cross_to_rust(g))[e]`.
+- `proofs/quniq.rs`: `lemma_quot_unique` (the solutions of Eq. (4) are unique up to `peq`).
+- `proofs/comb.rs` (with `comb_main.rs`, `comb_quo.rs`, `comb_canc.rs`): `theorem_rust_comb`
+  (alignment item D18). Rust's factored `Comb` (`rc_lambda`, `rc_psi`, with the quotients of any
+  solution of Eq. (4), Rust's `xi`, and Rust's `b_w_scalars`) equals Lean's `lambda` and `psi`
+  for every ciphertext `ct`.
 
 Field identities use reflection (`proofs/field.rs`): an expression tree has a
 field value and an integer value, and they agree mod q. Large identities are
