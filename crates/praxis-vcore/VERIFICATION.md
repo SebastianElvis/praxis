@@ -39,6 +39,14 @@ cargo build --release         # normal build (ghost code is erased)
 - `domain.rs`: `Domain` (the caller supplies the root `h`), `blocks`, `vanishing_eval`, `vanishing_coeffs`, `eval_on_block`, `interp_on_block`, `interpolate_prefix`, `evaluate_prefix`, `mul_binomial`.
 - `examples/ntt_speed.rs`: times `fft` and `ifft` on `2^20` elements.
 
+## Modules
+
+- `math`, `field`: arithmetic mod q and mod p.
+- `groth16`: Lemma 1 of `praxis-groth16/DESIGN.md` (`exact.rs`), the exec
+  bound checkers that the Groth16 builder calls (`bounds.rs`), and the gadget
+  identities and group facts (`algebra.rs`). DESIGN.md section 9 lists what
+  stays a paper argument.
+
 ## Trusted items
 
 | Item | File | Why trusted |

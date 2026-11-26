@@ -715,6 +715,7 @@ dependencies = [
  "num-bigint",
  "praxis",
  "praxis-bqs",
+ "praxis-vcore",
  "rand 0.8.8",
  "rand_chacha",
  "rayon",

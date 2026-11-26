@@ -12,6 +12,7 @@
 //!   sound and complete against the spec `encode`.
 //! - `domain`: the bit-reversed domain `H`, its aligned blocks, vanishing
 //! - `framing`: the byte format of a ciphertext, with a parser proved
+//! - `groth16`: proofs for the Groth16 encoder (`praxis-groth16/DESIGN.md`).
 //! - `ntt`: the radix-2 NTT over `Fr` (forward, inverse, coset) and bit reversal.
 
 #![allow(non_snake_case)]
@@ -23,6 +24,7 @@ pub mod cap;
 pub mod ext;
 pub mod field;
 pub mod framing;
+pub mod groth16;
 pub mod math;
 pub mod domain;
 pub mod ntt;
