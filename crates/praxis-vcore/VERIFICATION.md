@@ -20,6 +20,13 @@ cargo build --release         # normal build (ghost code is erased)
   Milestones remove them; the goal is that only the trusted base keeps them.
 - `axiom fn` marks a trusted fact. Every one is listed below.
 
+## Modules
+
+- `math/ntt_spec.rs`: field laws, sums, `peval` lemmas, roots of unity, the recursive DFT `dft` (`lemma_dft_eval`, `lemma_dft_inv`), and bit reversal.
+- `ntt.rs`: `fft`, `ifft`, `coset_fft`, `coset_ifft`, `bitrev`. The root `w` must satisfy `is_root(w, k)`.
+- `domain.rs`: `Domain` (the caller supplies the root `h`), `blocks`, `vanishing_eval`, `vanishing_coeffs`, `eval_on_block`, `interp_on_block`, `interpolate_prefix`, `evaluate_prefix`, `mul_binomial`.
+- `examples/ntt_speed.rs`: times `fft` and `ifft` on `2^20` elements.
+
 ## Trusted items
 
 | Item | File | Why trusted |
