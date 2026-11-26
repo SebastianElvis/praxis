@@ -14,5 +14,7 @@
 #![allow(unused_imports)]
 #![allow(unused_variables)]
 
+pub mod ext;
 pub mod field;
 pub mod math;
+pub mod ring;
