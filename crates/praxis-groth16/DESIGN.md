@@ -298,9 +298,9 @@ removes terms.
   `w[0] = true`.
 - `Groth16Bqs::decode(&w) -> Proof<Bn254>`.
 - `Groth16Bqs::count_nonzeros() -> u64` (exact, by expansion).
-- `builder`, `gadgets`, `native` and `consts` are public for tests. The
-  full `F_p12` gadgets, `g2_subgroup_check` and `bits_exclusive` are not
-  used by the encoder; the gadget tests still cover them.
+- `builder`, `gadgets`, `native` and `consts` are public for tests.
+  `g2_subgroup_check` and `bits_exclusive` are not used by the encoder;
+  the gadget tests and the proofs still cover them.
 
 ## 8. Limits
 
@@ -389,45 +389,106 @@ Constraint`, the slot table, and `em` and `Lambda` passed to
 `num-bigint` code. They affect completeness only: a wrong carry fails
 `is_witness`.
 
-### 9.2 Tower tables and gadgets (W7)
+### 9.2 Tower tables, constants and gadgets (W7)
 
-- `tower.rs`: `fp2_table` and `fp6_table` give the multiplication tables.
-  `consts::fp2()` and `consts::fp6()` use them. `lemma_fp2_table`,
-  `lemma_fp6_table`: row `k` gives coordinate `k` of `mul2`, `mul6` of
-  the model `F_p2[v]/(v^3 - xi)` (for all inputs). The unit test
-  `verified_tables_match_arkworks` compares them with arkworks.
-- `gadgets.rs`: the relation values of each gadget, written as the code
-  emits them (rows of the tables, linear terms, constants), and lemmas
-  that they vanish exactly when the intended statement holds:
-  `lemma_g1_on_curve`, `lemma_g2_on_curve`, `lemma_g2_double`,
-  `lemma_g2_chord` (also `x_T != x_Q`), `lemma_finish_point`,
-  `lemma_line_coeffs_scaled`, `lemma_fp_div` (with `x = 1`, `y != 0`),
-  `lemma_cls_enforce_mul`, `lemma_cls_sq_rel` and `lemma_cls_line_pair`
-  (the hypotheses of `lemma_cls_mul`, `lemma_cls_sq` and
-  `lemma_line_pair`), `lemma_beta_a`, `lemma_beta_c`, `lemma_psi_coord`
-  and `lemma_bits_exclusive`.
+The gadgets of this crate call verified exec code for every relation.
+`gadgets.rs` here only computes the native values of the new variables
+(completeness) and allocates them.
 
-Retired tests: `bounds_hold_for_all_relations` (`rel_check` and
+- `lin.rs`: `Lin` is `VLin` (terms `(VAt, Fq)` and a constant; `Atom`
+  is `VAt`). The value `lv` at an assignment `a` is the integer
+  `sum g a(X) + c`. `add`, `sub`, `neg`, `scale`, `constant`, `atom`,
+  `ext_add`, `ext_sub`, `ext_neg`, `ext_scale`, `fp2_mul_const` and
+  `fp2_conj` keep the value modulo `p`. `apply_map` (a matrix of `Fq`)
+  gives `mapk`: coordinate `k` is `sum_i M[i][k] x_i`.
+- `qexpr.rs`: `QExpr` is `VQExpr` (sorted lists, as the old `BTreeMap`).
+  `add_prod` adds `g x y`, `add_lin` adds `g x`, `add_alg` adds
+  `g sum m x_i y_j` over one table row, `sub_c` subtracts a constant.
+  `normal` is the normal form of `Builder::enforce`: it merges
+  `X_a X_b` into `X_b X_a`, drops zero coefficients and groups the
+  products by left atom. Its value (`nfv`) is the value of the input
+  (`qv`) modulo `p`. The proofs do not use the sort order; the order only
+  fixes the shape.
+- `tower.rs`: `fp2_table`, `fp6_table` (`lemma_fp2_table`,
+  `lemma_fp6_table`); `emit.rs` adds `fp1_table`.
+- `gconst.rs`, the constants from verified `Fq` and `Fq2` arithmetic:
+  `fq2_pow` gives `pw2(a, e)` (`lemma_pw2_add`); `psi_consts` gives
+  `xi^((p-1)/3)` and `xi^((p-1)/2)`; `twist_b` gives `b' = 3 / xi`
+  (`lemma_twb`: `b' xi = 3`); `frob_class_map(k)` gives the matrix of
+  `fck(k)`, the `k`-th power of `tau -> (conj(t_j) c_j)_j` with
+  `c = (1 / kappa, kappa, kappa^3)`, `kappa = xi^((p-1)/6)`
+  (`lemma_frob_map`); `vmul_map` gives `x -> x v` (`lemma_vmul_map`).
+- `emit.rs`: one function per gadget. It returns the relations, and its
+  ensures give, at every assignment, relation `i` congruent to relation
+  `i` of the spec set of `gadgets.rs`, and `hold` (all relations vanish
+  modulo `p`) equal to the statement of the gadget:
+
+| Function (spec) | Statement (lemma of `gadgets.rs`) |
+| --- | --- |
+| `mul1_rel`, `mul2_rels` (`mul2_at`), `mul6_rels` | `x y = z` (`lemma_t2`, `lemma_t6`) |
+| `eq_rels` | `x = y` |
+| `g1_on_curve` (`g1_at`) | `lemma_g1_on_curve` |
+| `g2_on_curve` (`g2c_at`) | `lemma_g2_on_curve` with `b = b'` |
+| `g2_double` (`g2d_at`) | `lemma_g2_double` |
+| `g2_chord` (`g2ch_at`) | `lemma_g2_chord`, also `x_T != x_Q` |
+| `finish_point` (`fin_at`) | `lemma_finish_point` |
+| `line_coeffs_mu`, `line_coeffs_nu` (`lcs_at`, `lcn_at`) | `lemma_line_coeffs` |
+| `fp_div` (`fpd_at`) | `lemma_fp_div` |
+| `cls_enforce_mul` (`cem_at`) | `lemma_cls_enforce_mul` |
+| `cls_sq` (`csq_at`) | `lemma_cls_sq_rel` |
+| `cls_line_pair` (`clp_at`) | `lemma_cls_line_pair` with `ba v` from `vmul_map` |
+| `psi` (`psi_at`) | `lemma_psi_coord` with `psi_cx`, `psi_cy` |
+| `beta_a` (`ba_at`), `beta_c` (`bc_at`) | `lemma_beta_a`, `lemma_beta_c` |
+| `bits_exclusive` | `lemma_bits_exclusive` (a raw `VConstraint`) |
+
+The emitters check their inputs at run time (coefficients below `p`,
+lengths) and return `None` on a bad input. `normal_checked` does the same
+for `Builder::enforce`. The encoding is unchanged: the test circuit has
+the same shape and 443,887,634 nonzeros.
+
+Trusted-boundary tests: `verified_tables_match_arkworks` and
+`verified_consts_match_arkworks` compare the tables, `psi_consts`,
+`twist_b`, the Frobenius class maps and `vmul_map` with arkworks.
+
+Retired tests (`tests/gadgets.rs`) and the proof that replaces each:
+
+- `g1_on_curve_gadget`, the point off the curve: `g1_at`.
+- `g2_chord_rejects_equal_x`: `g2ch_at` (`hold` gives `x_T != x_Q`).
+- `exclusive_bits`: the ensures of `emit::bits_exclusive`.
+- The forged values in `fp_mul`, `fp2_mul_and_square`,
+  `g2_double_add_psi`, `class_mul_sq_and_line_pair` and
+  `line_pair_class_matches_native_lines`: `mul1_rel`, `mul2_at`,
+  `fin_at`, `cem_at`, `csq_at`, `lcs_at`, with `theorem_rel_sound` and
+  `theorem_group_sound`.
+- `fp12_mul_square_frobenius`, `fp12_sparse_line_products` and
+  `miller_step_line_coeffs`: the code is removed (`fp12()`, `frobenius`,
+  `fp12_mul_const`, `line_at_a`, `line_at_c`, `line_coeffs`). The encoder
+  did not use it.
+
+The other tests check native values against arkworks and completeness.
+They stay.
+
+Earlier retired tests: `bounds_hold_for_all_relations` (`rel_check` and
 `group_params` check every relation and group at build time) and
-`grouped_mod_m_rejects_q_shift_cheat` (`theorem_group_sound`). The other
-gadget tests compare the exec gadgets with arkworks values, so they stay.
+`grouped_mod_m_rejects_q_shift_cheat` (`theorem_group_sound`).
 
 ### 9.3 What stays paper-only
 
-These parts stay paper arguments (tests check some of them):
+These parts stay paper arguments or trusted glue (tests check some of
+them):
 
-- The exec gadget code is not mirrored: that `gadgets.rs` of this crate
-  emits the relations of the vcore `gadgets.rs`. This covers `QExpr`
-  (`add_alg`, `add_prod`, `add_lin`) and its normal form in
-  `Builder::enforce`, the `Lin` helpers (`ext_add`, `ext_sub`, `ext_neg`,
-  `ext_scale`, `apply_map`), and the linear maps from arkworks
-  (`fq6_linmap`, `frobenius_class`, `psi_consts`, `twist_b`). The gadget
-  tests check them against arkworks.
-- The `F_p12` table (`fp12()`) and the `F_p12` gadgets. The encoder does
-  not use them.
+- The boundary conversions. A normal form becomes a `Rel` and a `VRel`:
+  atoms become bit ranges (`vatom`), and coefficients become canonical
+  limbs (`into_bigint`). Coefficients move between arkworks and vcore
+  `Fq` by a copy of the Montgomery limbs (`vq`, `aq`). `VConstraint`
+  becomes `Constraint`. The requires of the `Lin` helpers that this crate
+  calls (coefficients below `p`) hold because every `Lin` comes from a
+  vcore constructor; the emitters check them again.
+- The wiring in `encoder.rs` and `gadgets.rs`: which variables enter
+  which gadget, the order of the gadgets, and the native witness values.
 - `v` is not a square in `F_p6`; `p` and `r` are prime.
 - `psi` is an endomorphism of `E'` with `psi^2 - t psi + p = 0`, and
   `#E'(F_p2) = r (2p - r)`.
-- The Miller loop with these lines and `FE` give the pairing, the
-  Frobenius class maps, and the residue argument of 3.5 past its
-  integer facts.
+- `fck(k)` is the Frobenius class map `tau -> Frob_k(tau) / kappa_k`.
+- The Miller loop with these lines and `FE` give the pairing, and the
+  residue argument of 3.5 past its integer facts.

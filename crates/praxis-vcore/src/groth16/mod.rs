@@ -11,6 +11,11 @@
 //!   Lemma 1 for the emitted constraints (section 9.1).
 //! - `tower`: the multiplication tables of `F_p2` and `F_p6` (section 9.2).
 //! - `gadgets`: the relations of each gadget and what they enforce.
+//! - `lin`, `qexpr`: the exec affine and quadratic forms of the builder and
+//!   the normal form of a relation (section 9.2).
+//! - `gconst`: the constants of the gadgets (section 9.2).
+//! - `emit`: the relations that each gadget emits, with the proof that
+//!   they are the spec relations of `gadgets` (section 9.2).
 
 pub mod algebra;
 pub mod bounds;
@@ -18,7 +23,11 @@ pub mod encode;
 pub mod encode_cons;
 pub mod encode_grp;
 pub mod encode_spec;
+pub mod emit;
 pub mod encode_thm;
 pub mod exact;
 pub mod gadgets;
+pub mod gconst;
+pub mod lin;
+pub mod qexpr;
 pub mod tower;

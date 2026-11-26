@@ -25,100 +25,36 @@ use praxis_vcore::groth16::encode::{VAtom, VRel};
 use praxis_vcore::groth16::{encode_cons, encode_grp};
 use praxis_vcore::qap::VConstraint;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// An unknown of a relation: an `F_p` variable (by id) or one bit (by BQS index).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Atom {
-    Fp(u32),
-    Bit(u32),
+/// An unknown of a relation, an affine form and a quadratic form over
+/// `F_p`. They are the Verus-verified types of `praxis_vcore::groth16`
+/// (`lin.rs`, `qexpr.rs`, DESIGN 9.2). Coefficients are vcore `Fq` in
+/// Montgomery form, the same limbs as `ark_bn254::Fq`.
+pub use praxis_vcore::groth16::lin::{VAt as Atom, VLin as Lin};
+pub use praxis_vcore::groth16::qexpr::VQExpr as QExpr;
+use praxis_vcore::field::fq::Fq as VFq;
+use praxis_vcore::groth16::emit;
+
+/// An arkworks `Fq` as a vcore `Fq` (the same Montgomery limbs).
+pub fn vq(x: Fq) -> VFq {
+    VFq { l: x.0 .0 }
 }
 
-/// An affine form `sum g_a X_a + c` over `F_p`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Lin {
-    pub terms: Vec<(Atom, Fq)>,
-    pub c: Fq,
+/// A vcore `Fq` as an arkworks `Fq`. The vcore code keeps the limbs below `p`.
+pub fn aq(x: &VFq) -> Fq {
+    Fq::new_unchecked(BigInt(x.l))
 }
 
-impl Lin {
-    pub fn zero() -> Self {
-        Self::default()
-    }
-    pub fn constant(c: Fq) -> Self {
-        Self { terms: Vec::new(), c }
-    }
-    pub fn atom(a: Atom) -> Self {
-        Self { terms: vec![(a, Fq::from(1u64))], c: Fq::zero() }
-    }
-    pub fn is_zero(&self) -> bool {
-        self.terms.is_empty() && self.c.is_zero()
-    }
-    pub fn add(&self, o: &Lin) -> Lin {
-        let mut terms = self.terms.clone();
-        terms.extend_from_slice(&o.terms);
-        Lin { terms, c: self.c + o.c }
-    }
-    pub fn scale(&self, s: Fq) -> Lin {
-        if s.is_zero() {
-            return Lin::zero();
-        }
-        Lin { terms: self.terms.iter().map(|&(a, g)| (a, g * s)).collect(), c: self.c * s }
-    }
-    pub fn neg(&self) -> Lin {
-        self.scale(-Fq::from(1u64))
-    }
-    pub fn sub(&self, o: &Lin) -> Lin {
-        self.add(&o.neg())
-    }
+/// An arkworks `Fq2` as a vcore `Fq2`.
+pub fn vq2(x: ark_bn254::Fq2) -> praxis_vcore::field::fq2::Fq2 {
+    praxis_vcore::field::fq2::Fq2 { c0: vq(x.c0), c1: vq(x.c1) }
 }
 
-/// A quadratic form over `F_p`. Key `(a, b)` of `quad` is the product
-/// `X_a X_b`; `a` is the left factor (see [`Rel`]).
-#[derive(Clone, Debug, Default)]
-pub struct QExpr {
-    pub quad: BTreeMap<(Atom, Atom), Fq>,
-    pub lin: BTreeMap<Atom, Fq>,
-    pub c: Fq,
-}
-
-impl QExpr {
-    /// Add `g x y`. The atoms of `x` become left factors.
-    pub fn add_prod(&mut self, x: &Lin, y: &Lin, g: Fq) {
-        if g.is_zero() {
-            return;
-        }
-        for &(a, ga) in &x.terms {
-            for &(b, gb) in &y.terms {
-                *self.quad.entry((a, b)).or_insert(Fq::zero()) += g * ga * gb;
-            }
-            if !y.c.is_zero() {
-                *self.lin.entry(a).or_insert(Fq::zero()) += g * ga * y.c;
-            }
-        }
-        if !x.c.is_zero() {
-            for &(b, gb) in &y.terms {
-                *self.lin.entry(b).or_insert(Fq::zero()) += g * x.c * gb;
-            }
-            self.c += g * x.c * y.c;
-        }
-    }
-    /// Add `g x`.
-    pub fn add_lin(&mut self, x: &Lin, g: Fq) {
-        for &(a, ga) in &x.terms {
-            *self.lin.entry(a).or_insert(Fq::zero()) += g * ga;
-        }
-        self.c += g * x.c;
-    }
-    /// Add `g (x y)_k` in the algebra `alg`.
-    pub fn add_alg(&mut self, alg: &Algebra, x: &[Lin], y: &[Lin], k: usize, g: Fq) {
-        for &(i, j, m) in &alg.by_k[k] {
-            if !x[i].is_zero() && !y[j].is_zero() {
-                self.add_prod(&x[i], &y[j], g * m);
-            }
-        }
-    }
+/// A vcore `Fq2` as an arkworks `Fq2`.
+pub fn aq2(x: &praxis_vcore::field::fq2::Fq2) -> ark_bn254::Fq2 {
+    ark_bn254::Fq2::new(aq(&x.c0), aq(&x.c1))
 }
 
 /// One `F_p` relation in normal form, with its carry bits.
@@ -264,7 +200,7 @@ fn vrel_of(fp_start: &[u32], prods: &[(Atom, Vec<(Atom, Fq)>)], lin: &[(Atom, Fq
 
 /// The verified constraint as a `praxis_bqs` constraint. Both `Fr` types
 /// store the same Montgomery limbs.
-fn constraint_of(c: VConstraint) -> Constraint {
+pub(crate) fn constraint_of(c: VConstraint) -> Constraint {
     let lc = |v: Vec<(u32, VFr)>| LinComb(v.into_iter().map(|(i, x)| (i, Fr::new_unchecked(BigInt(x.l)))).collect());
     Constraint { products: c.products.into_iter().map(|p| Product { a: lc(p.a), b: lc(p.b) }).collect(), c: lc(c.c) }
 }
@@ -611,7 +547,7 @@ impl Builder {
     }
 
     pub fn val(&self, l: &Lin) -> Fq {
-        l.terms.iter().map(|&(a, g)| g * self.atom_val(a)).sum::<Fq>() + l.c
+        l.terms.iter().map(|&(a, g)| aq(&g) * self.atom_val(a)).sum::<Fq>() + aq(&l.c)
     }
 
     pub fn vals_of(&self, x: &[Lin]) -> Vec<Fq> {
@@ -640,43 +576,34 @@ impl Builder {
     }
 
     /// Enforce `q = 0 (mod p)`. Allocate its carry and assert its bounds.
+    ///
+    /// The Verus-verified `normal` merges `X_a X_b` and `X_b X_a`, drops zero
+    /// coefficients and groups the products by left atom. It keeps the value
+    /// modulo `p` (DESIGN 9.2).
     pub fn enforce(&mut self, q: QExpr) {
+        let (ps, ls, c) = emit::normal_checked(q).expect("relation coefficients");
+        let prods: Vec<(Atom, Vec<(Atom, Fq)>)> =
+            ps.into_iter().map(|(l, rs)| (l, rs.iter().map(|(b, g)| (*b, aq(g))).collect())).collect();
+        let lin: Vec<(Atom, Fq)> = ls.iter().map(|(a, g)| (*a, aq(g))).collect();
+        let c = aq(&c);
+
         // Check the builder values (useful to catch gadget bugs).
-        let mut res = q.c;
-        for (&(a, b), &g) in &q.quad {
-            res += g * self.atom_val(a) * self.atom_val(b);
+        let mut res = c;
+        for (l, rs) in &prods {
+            for &(b, g) in rs {
+                res += g * self.atom_val(*l) * self.atom_val(b);
+            }
         }
-        for (&a, &g) in &q.lin {
+        for &(a, g) in &lin {
             res += g * self.atom_val(a);
         }
         if !res.is_zero() {
             self.bad.push(self.rels.len());
         }
 
-        // Merge `X_a X_b` and `X_b X_a`, then group by left atom.
-        let mut quad = q.quad;
-        let keys: Vec<(Atom, Atom)> = quad.keys().copied().filter(|(a, b)| a > b).collect();
-        for (a, b) in keys {
-            if let Some(&g2) = quad.get(&(b, a)) {
-                let g1 = quad.remove(&(a, b)).unwrap();
-                quad.insert((b, a), g1 + g2);
-            }
-        }
-        let mut prods: Vec<(Atom, Vec<(Atom, Fq)>)> = Vec::new();
-        for ((a, b), g) in quad {
-            if g.is_zero() {
-                continue;
-            }
-            match prods.last_mut() {
-                Some((l, rs)) if *l == a => rs.push((b, g)),
-                _ => prods.push((a, vec![(b, g)])),
-            }
-        }
-        let lin: Vec<(Atom, Fq)> = q.lin.into_iter().filter(|(_, g)| !g.is_zero()).collect();
-
         // Bounds (verified, DESIGN 2.2 - 2.4): S_max = tcount (p - 1),
         // K = bitlen(S_max / p), Lambda = floor(max(S_max, (2^K - 1) p) / q).
-        let mut vr = vrel_of(&self.fp_start, &prods, &lin, q.c, 0, 0);
+        let mut vr = vrel_of(&self.fp_start, &prods, &lin, c, 0, 0);
         let t = encode_cons::rel_tcount(&vr).expect("bound too large");
         let p = p_big();
         let smax = BigUint::from(t) * (&p - 1u32);
@@ -689,7 +616,7 @@ impl Builder {
         // The checker gives E_abs < (Lambda + 1) q, S_max < 2^K p and em = tcount + K.
         let em = encode_cons::rel_check(&vr, lam).expect("relation bounds");
         let idx = self.rels.len() as u32;
-        self.rels.push(Rel { prods, lin, c: q.c, k_start, k_len, lam, em });
+        self.rels.push(Rel { prods, lin, c, k_start, k_len, lam, em });
         if lam > 0 {
             let mut cand = self.open.clone();
             cand.push(idx);
@@ -701,14 +628,21 @@ impl Builder {
         }
     }
 
+    /// Enforce every relation of a verified gadget (`praxis_vcore::groth16::emit`).
+    pub fn enforce_all(&mut self, rels: Option<Vec<QExpr>>) {
+        for q in rels.expect("gadget inputs") {
+            self.enforce(q);
+        }
+    }
+
     /// Enforce `x y = z` in `alg`. The atoms of `x` are left factors.
     pub fn enforce_mul(&mut self, alg: &Algebra, x: &[Lin], y: &[Lin], z: &[Lin]) {
-        let one = Fq::from(1u64);
-        for k in 0..alg.dim {
-            let mut q = QExpr::default();
-            q.add_alg(alg, x, y, k, one);
-            q.add_lin(&z[k], -one);
-            self.enforce(q);
+        let (x, y, z) = (x.to_vec(), y.to_vec(), z.to_vec());
+        match alg.dim {
+            1 => self.enforce_all(emit::mul1_rel(&x[0], &y[0], &z[0]).map(|q| vec![q])),
+            2 => self.enforce_all(emit::mul2_rels(&x, &y, &z)),
+            6 => self.enforce_all(emit::mul6_rels(&x, &y, &z)),
+            _ => panic!("no verified table"),
         }
     }
 
@@ -722,12 +656,7 @@ impl Builder {
 
     /// Enforce `x = y` coordinate by coordinate.
     pub fn enforce_eq(&mut self, x: &[Lin], y: &[Lin]) {
-        for (a, b) in x.iter().zip(y) {
-            let mut q = QExpr::default();
-            q.add_lin(a, Fq::from(1u64));
-            q.add_lin(b, -Fq::from(1u64));
-            self.enforce(q);
-        }
+        self.enforce_all(emit::eq_rels(&x.to_vec(), &y.to_vec()));
     }
 
     pub fn raw(&mut self, c: Constraint) {
@@ -920,10 +849,10 @@ fn limbs3(x: &BigUint) -> (u128, u128, u128) {
         let u = b.alloc(&[f(), f(), f(), f(), f(), f()]);
         cls_mul(&mut b, &t, &u);
         let bit = b.bit(true);
-        let mut q = QExpr::default();
-        q.add_prod(&bit, &x[0], f());
-        q.add_lin(&bit, f());
-        q.c = f();
+        let mut q = QExpr::new();
+        q.add_prod(&bit, &x[0], vq(f()));
+        q.add_lin(&bit, vq(f()));
+        q.c = vq(f());
         b.enforce(q);
         g1_on_curve(&mut b, &x[0], &x[1]);
         let (c, _) = b.finish();
