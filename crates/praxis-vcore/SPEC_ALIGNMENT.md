@@ -98,7 +98,7 @@ Conventions:
 | `phi` | `phi` (Forms.lean) | `phi_e` (Def. 5.1) | `Matrix::forms_eval` | — |
 | `form_vec`, `forms_of` | `formVec` (Forms.lean), `formsOf` (Enc.lean) | `Forms(M)` (Fig. 9, Line 1) | not stored | — |
 | `z_of` | `zOf` (Kummer.lean) | `z(w) = sum_e phi_e(w) T^e` | `Matrix::forms_eval` | — |
-| `z_w` | `phi A e x` | `z(w)` | `Matrix::forms_eval`, `forms_eval_bool` | Equal to `z_of (forms_of A)` by linearity (later milestone). |
+| `z_w` | `phi A e x` | `z(w)` | `Matrix::forms_eval`, `forms_eval_bool` | Proved (W5, `math/bridge.rs`): `zforms == z_w` (`lemma_zforms_z_w`) and `z_w == z_of (forms_of A)` (`lemma_z_w_z_of`). |
 | `lam` | `lam` (Kummer.lean) | `z[x] = sum_e x^e phi_e` (Fig. 9, Line 6) | `Matrix::forms_subst` | — |
 | `weight`, `w_key_of` | `weight`, `wKey` (Grid.lean) | `xi_c(w)`, `xi_key(w)` | `xi`, `xi[0]` | — |
 
@@ -216,6 +216,23 @@ Conventions:
 | `rust_search`, `abs` | — | least `|t|` (Fig. 10, Line 9) | `search::search` | D5 |
 | `rust_dec_key_exp` | — | Fig. 10 | `decrypt_from` | D4 |
 
+## W5: the verified scheme algebra (`scheme_alg.rs`, `math/bridge.rs`)
+
+| Verus | Spec | Rust | Notes |
+|---|---|---|---|
+| `Grid` methods | `rust_kind`, `rust_k_leg`, `rust_cell`, `rust_split_*`, `rust_k_c`, `rust_is_u` | `weights::Grid` | `praxis::weights::Grid` calls them. |
+| `weights`, `xi` | `rust_u`, `rust_v`, `u_elem`, `v_elem`, `rust_xi` | `weights::weights`, `weights::xi` | Schoolbook products (no FFT). |
+| `cancellation`, `grid_sums`, `z_shifts` | `cancel_exact`, `x0`, `x_cross`, `cu`..`cu2`, `z_circ`, `z_minus`, `z_plus` | `weights::cancellation` | `Some` exactly when `cancel_exact`. Lemma 5.4 (always `Some`) is open. |
+| `sample_r`, `center` | `rust_sample_r`, `rust_center` | `scheme::sample_r`, `scheme::center` | The draws stay in Rust, in the same order. |
+| `EncAlg` and its methods | `pi_at`, `leg_scale`, `gamma`, `kappa`, `g1_exp`, `g2_exp`, `r1_exp`, `r2_exp` | `encrypt_into`, `EncState::h_row` | Hold for every `dm`, `v` that the public inputs match (`EncAlg::ok`). |
+| `subst_points` | the points `omega^(m-1) ups`, `-ups`, `-omega ups` of `leg_mask` | `forms_subst(-ups / omega)` | Rust now uses `omega^(m-1) ups`; it equals `-ups/omega` as `omega^m = -1`. Same bytes. |
+| `f_leg_scalars`, `chunk`, `rem_chunk`, `b_w_scalars` | `rust_cell`, `coef`, `rem_k`, `b_w_scalars` | `decrypt_from` | `rem_k(nu, i) = i + 1 + i / (nu - 1)` is a bijection onto the `k` with `nu` not dividing `k`. |
+| `div_exact_p` (`ext.rs`) | `dquot` | `Ext::div_exact_p` | W5 adds `vals(q) == dquot(f, n)` to the ensures. |
+
+No inconsistency in `spec/` showed up in W5. The W5 proofs close the open
+notes on `z_w` and item 16. `EncPub::matches` asks `cseq(dm.z)` (it holds for
+`to_qap`, a product of linear factors; W5 does not prove it) and `rho == dm.pts.rho mod q`.
+
 ## Differences to close
 
 Each item states the difference, the side that should change, and why.
@@ -331,8 +348,9 @@ Each item states the difference, the side that should change, and why.
 16. **Reduction mod `P(T)`.** Lean's `reduceP` folds two chunks
     (`p_e + c0 p_{e+n}`), which is exact only for degree below `2n`. Rust's
     `Ext::reduce` folds all chunks with `c0^m`. Every product has degree at
-    most `2n - 2`, so they agree. **Change neither;** a later milestone proves
-    `ext_mul == kmul` for inputs of length `n`.
+    most `2n - 2`, so they agree. **Change neither.** Closed (W5):
+    `lemma_emul_kmul` proves `emul == kmul` for inputs of length `n`, and
+    `lemma_emul_ext_mul` proves `emul == ext_mul` (`math/bridge.rs`).
 
 17. **Draw of `tau`.** Lean excludes `tau` in the point set; Rust redraws
     while `Z_P(tau) = 0`, where `Z_P` vanishes exactly on the `D` points. Same

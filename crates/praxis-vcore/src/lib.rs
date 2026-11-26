@@ -10,11 +10,13 @@
 //! - `field`: exec field elements in Montgomery form (`Fr` mod q, `Fq` mod p).
 //!   polynomials, and evaluation and interpolation on prefixes.
 //!   sound and complete against the spec `encode`.
+//!   cancellation, sampler, every exponent), proved against `spec/`.
 //! - `domain`: the bit-reversed domain `H`, its aligned blocks, vanishing
 //! - `framing`: the byte format of a ciphertext, with a parser proved
 //! - `groth16`: proofs for the Groth16 encoder (`praxis-groth16/DESIGN.md`).
-//! - `search`: the baby-step giant-step search of `Dec`, generic over the group.
 //! - `ntt`: the radix-2 NTT over `Fr` (forward, inverse, coset) and bit reversal.
+//! - `scheme_alg`: the scalar algebra of `Enc` and `Dec` (grid, weights,
+//! - `search`: the baby-step giant-step search of `Dec`, generic over the group.
 
 #![allow(non_snake_case)]
 // Spec-only imports look unused to rustc, which erases ghost code.
@@ -32,3 +34,4 @@ pub mod ntt;
 pub mod ring;
 pub mod search;
 pub mod spec;
+pub mod scheme_alg;

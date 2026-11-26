@@ -61,6 +61,56 @@ cargo build --release         # normal build (ghost code is erased)
   identities and group facts (`algebra.rs`). DESIGN.md section 9 lists what
   stays a paper argument.
 
+## Bridge lemmas (`math/bridge.rs`, W5)
+
+The specs of the exec code (W3a, `math/ext_spec.rs`) equal the Lean specs (W1, `spec/`):
+
+- `lemma_emul_ext_mul`: `emul == ext_mul`. `lemma_emul_kmul`: `emul == kmul` for inputs of length `n` (alignment item 16).
+- `lemma_psubst_eq`: `psubst == subst_scale`. `lemma_psubst_sigma`: `psubst(a, omega^s) == sigma(p, s, a) == rust_sigma(p, a, s)`.
+- `lemma_weights_eq`: `rust_u == u_elem`, `rust_v == v_elem`. `lemma_rust_xi_weight`: `rust_xi(u, v)[c] == cell_weight(cell_of_rust(c))`.
+- `lemma_div_exact_iff`: `pdivides == div_p_exact` and `dquot == div_p_quot`.
+- `lemma_peval_xminus`: `(a (X - r))(x) = a(x) (x - r)`, so `Z_key(tau) = Z(tau) (tau - rho)`.
+- `lemma_zforms_z_w`: `zforms == z_w` for the Rust matrix layout (`rust_layout`, the map `rust_entry`).
+- `lemma_z_w_z_of`: `z_w == z_of(forms_of)`. The forms are linear (`lemma_zrow_lin`).
+- `lemma_zsubst_lam`: `zsubst == lam(forms_of)`.
+
+## Scheme algebra (`scheme_alg.rs`, W5)
+
+Every function is verified. Randomness, group operations, rayon, and I/O stay in `praxis`.
+`Prm::sp()` is the `SpecParams` of the exec parameters. `EncCoins::sv()` is the `SpecCoins`.
+The `Enc` ensures hold for every QAP `dm` and forms `v` with `EncAlg::ok(dm, v)`
+(the public inputs `A_j(tau)`, `B_j(tau)`, `z[x]`, `L_rho(tau)`, `Z(tau)`, `Z_0(tau)`, `rho` match them).
+
+| Function | Ensures |
+|---|---|
+| `Grid::{n_legs, n_cells, kind, k_leg, cell, split, k_c, is_u}` | equal to `n_legs`, `n_cells`, `rust_kind`, `rust_k_leg`, `rust_cell`, `rust_split_*`, `rust_k_c`, `rust_is_u` |
+| `weights(z, n, c0, omega)` | `(rust_u, rust_v)` and `(u_elem, v_elem)` of `z` |
+| `xi(grid, u, v)` | `rust_xi(p, u, v)` |
+| `grid_sums`, `z_shifts` | `cu, cv, cu1, cv1, cu2`; `z_circ, z_minus, z_plus` |
+| `cancellation(prm, xi, z)` | `Some` exactly when `cancel_exact`; then `x0[a] == x0(a + 1)`, `cross[i] == x_cross(i)` |
+| `sample_r(r_raw, r_star, n_vars, g)` | `rust_sample_r(p, r_star, r_raw)` (and the draws meet `rust_draws_wf`) |
+| `center(n_vars, g, wt)` | `rust_center(p, wt)` |
+| `subst_points` | `omega^(m-1) ups`, `-ups`, `-omega ups` (the points of `leg_mask`) |
+| `pi_k1`, `s_leg`, `EncAlg::gamma`, `EncAlg::kappa` | `pi_at`, `leg_scale`, `gamma`, `kappa` |
+| `EncAlg::left_elem`, `left_row` | `g1_exp(L1(k1, i))`, `g1_exp(L2(k1, i))` |
+| `EncAlg::h_ctx`, `h_elem`, `h_row` | `r1_exp`, `r2_exp`, `g2_exp(ZeroCoordinate)`, `g2_exp(R2)` |
+| `tau_powers`, `EncAlg::p_quo`, `p_rem` | `g1_exp(QP(k))`; `g1_exp(RP(rem_k(nu, i)))`, all `k < Delta'` with `nu` not dividing `k` |
+| `EncAlg::y_col` | `g1_exp(GY(i))` |
+| `EncAlg::b_quo`, `b_rem` | `g2_exp(QB(cell_of_rust(c), j))`, `g2_exp(RB(cell_of_rust(c), j))` at `c J + j` |
+| `EncAlg::b_tie`, `b_cross` | `g2_exp(GM(a + 1, e))`; `g2_exp(GB(rust_cross_to_lean(i), e))` |
+| `f_leg_scalars`, `chunk`, `rem_chunk` | `xi[rust_cell(k1, leg)]`; `coef(h, base + k)`; `coef(r_w, j Delta' + rem_k(nu, i))` |
+| `b_w_scalars(cc)` | the spec `b_w_scalars(p, xi, z)` when `canc_ok` |
+
+`lemma_rem_k` and `lemma_rem_index` prove that `rem_k(nu, i) = i + 1 + i / (nu - 1)` is an
+increasing bijection from `i >= 0` onto the `k >= 1` with `nu` not dividing `k`, with inverse
+`k - k / nu - 1` (`rem_index`).
+
+`cancellation` returns `None` exactly when a division by `P(T)` is not exact. The proof that
+`cancel_exact` holds for the weights of every `z` (Lemma 5.4) is not done here.
+
+`praxis::weights` and the scalar parts of `praxis::scheme` call these functions
+(`praxis::vbridge` copies the Montgomery limbs). The ciphertext bytes are unchanged.
+
 ## Trusted items
 
 | Item | File | Why trusted |

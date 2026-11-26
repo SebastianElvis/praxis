@@ -8,3 +8,4 @@ pub mod poly;
 pub mod ext_spec;
 pub mod ntt_spec;
 pub mod powlemmas;
+pub mod bridge;
