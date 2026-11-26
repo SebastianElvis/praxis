@@ -294,6 +294,8 @@ pub fn fft(a: &Vec<Fr>, w: &Fr, Ghost(k): Ghost<nat>) -> (out: Vec<Fr>)
 }
 
 /// The raw inverse: `peval(out, w^j) == e[j]` for a primitive `2^k`-th root `w`.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(40)]
 pub fn ifft(e: &Vec<Fr>, w: &Fr, Ghost(k): Ghost<nat>) -> (out: Vec<Fr>)
     requires e.len() == p2(k), all_wf(e@), w.wf(), is_root(w.v(), k),
     ensures
