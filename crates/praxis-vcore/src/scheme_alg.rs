@@ -683,11 +683,15 @@ fn tie_div(prm: &Prm, a: &Vec<Fr>, b: &Vec<Fr>, c: &Vec<Fr>, d: &Vec<Fr>) -> (r:
 
 /// Compute the cancellation polynomials (Equation (6)). `z` is `z(w)` and
 /// `xi` the weights of the cells. Returns `None` exactly when one of the
-/// three divisions by `P(T)` is not exact (`cancel_exact`).
+/// three divisions by `P(T)` is not exact (`cancel_exact`). For valid
+/// parameters and the weights `xi` of `z`, it returns `Some` (Lemma 5.4,
+/// `proofs::canc::lemma_cancellation_some`).
 pub fn cancellation(prm: &Prm, xi: &Vec<Fr>, z: &Vec<Fr>) -> (r: Option<Canc>)
     requires prm.wf(), wfs(xi@), wfs(z@), xi.len() == prm.k1 * (3 * prm.k2), z.len() == prm.n,
     ensures
         r.is_some() == cancel_exact(prm.sp(), vals(xi@), vals(z@)),
+        lean_valid(prm.sp()) && beta_laws(prm.sp())
+            && vals(xi@) == rust_xi(prm.sp(), rust_u(prm.sp(), vals(z@)), rust_v(prm.sp(), vals(z@))) ==> r.is_some(),
         match r {
             Some(cc) => canc_ok(prm.sp(), vals(xi@), vals(z@), cc),
             None => true,
@@ -696,6 +700,12 @@ pub fn cancellation(prm: &Prm, xi: &Vec<Fr>, z: &Vec<Fr>) -> (r: Option<Canc>)
     let ghost p = prm.sp();
     let ghost vxi = vals(xi@);
     let ghost vz = vals(z@);
+    proof {
+        if lean_valid(p) && beta_laws(p) && vxi == rust_xi(p, rust_u(p, vz), rust_v(p, vz)) {
+            lemma_vals_canon(z@);
+            crate::proofs::canc::lemma_cancellation_some(p, vz);
+        }
+    }
     let (u, v, u1, v1, u2) = grid_sums(prm, xi);
     let (z_o, z_m, z_p) = z_shifts(prm, z);
     let negw = fr::neg(&prm.omega);
@@ -1306,6 +1316,7 @@ impl EncAlg {
 }
 
 /// The exec tie mask is `theta_leg` at `j` (Line 7).
+#[verifier::spinoff_prover]
 proof fn lemma_theta(st: &EncAlg, hc: HCtx, j: int, dm: SpecQap, v: Forms, th: int)
     requires
         st.inv(), st.hctx_ok(hc), 0 <= j <= st.prm.n_vars, st.ok(dm, v),
@@ -1423,7 +1434,7 @@ pub proof fn lemma_rem_index(nu: int, k: int)
 }
 
 /// How `ceil(k / nu)` changes from `k` to `k + 1`.
-proof fn lemma_ceil_step(k: int, nu: int)
+pub proof fn lemma_ceil_step(k: int, nu: int)
     requires nu >= 2, k >= 0,
     ensures
         k % nu == 0 ==> ceil_div(k + 1, nu) == ceil_div(k, nu) + 1,

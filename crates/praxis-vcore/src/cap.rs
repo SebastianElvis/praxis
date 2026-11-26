@@ -44,11 +44,18 @@ pub fn search_cap(g: u64, n_vars: u64, b: u128) -> (cap: Option<u128>)
             exists|r: int| #![trigger r * r] 0 <= r && r * r >= s && (r == 0 || (r - 1) * (r - 1) < s)
                 && c == if b <= r { b as int } else { r }
         },
+        100 * (g as int) * (g as int) * (n_vars as int + 4) <= u128::MAX ==> cap is Some,
 {
     assert((g as u128) * (g as u128) <= 0xffff_ffff_ffff_fffe_0000_0000_0000_0001u128) by (nonlinear_arith)
         requires g <= 0xffff_ffff_ffff_ffffu64;
     let g2 = (g as u128) * (g as u128);
     let n4 = n_vars as u128 + 4;
+    proof {
+        assert(100 * (g as int) * (g as int) * (n_vars as int + 4) == (g2 as int * n4 as int) * 100) by (nonlinear_arith)
+            requires g2 == (g as u128) * (g as u128), n4 == n_vars as u128 + 4;
+        assert(g2 as int * n4 as int <= (g2 as int * n4 as int) * 100) by (nonlinear_arith)
+            requires g2 >= 0, n4 >= 0;
+    }
     let t = g2.checked_mul(n4)?;
     let s = t.checked_mul(100)?;
     let r = ceil_sqrt(s);

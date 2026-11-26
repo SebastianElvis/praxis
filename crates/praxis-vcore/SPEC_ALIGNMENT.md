@@ -214,7 +214,7 @@ Conventions:
 | `dec_key_exp` | `decRef` (Dec.lean) up to `maskMsg` | Fig. 10, Lines 2, 7–11 | `decrypt_from` | D1, D4, D12 |
 | `is_search_cap` | — | capped search (Sec. 5.2) | `search_cap` | D4 |
 | `rust_search`, `abs` | — | least `|t|` (Fig. 10, Line 9) | `search::search` | D5 |
-| `rust_dec_key_exp` | — | Fig. 10 | `decrypt_from` | D4 |
+| `rust_dec_key_exp` | — | Fig. 10 | `decrypt_from` | D4. W6: `e2e::dec_exponents` computes it (D18 closed). |
 
 ## W5: the verified scheme algebra (`scheme_alg.rs`, `math/bridge.rs`)
 
@@ -222,7 +222,7 @@ Conventions:
 |---|---|---|---|
 | `Grid` methods | `rust_kind`, `rust_k_leg`, `rust_cell`, `rust_split_*`, `rust_k_c`, `rust_is_u` | `weights::Grid` | `praxis::weights::Grid` calls them. |
 | `weights`, `xi` | `rust_u`, `rust_v`, `u_elem`, `v_elem`, `rust_xi` | `weights::weights`, `weights::xi` | Schoolbook products (no FFT). |
-| `cancellation`, `grid_sums`, `z_shifts` | `cancel_exact`, `x0`, `x_cross`, `cu`..`cu2`, `z_circ`, `z_minus`, `z_plus` | `weights::cancellation` | `Some` exactly when `cancel_exact`. Lemma 5.4 (always `Some`) is open. |
+| `cancellation`, `grid_sums`, `z_shifts` | `cancel_exact`, `x0`, `x_cross`, `cu`..`cu2`, `z_circ`, `z_minus`, `z_plus` | `weights::cancellation` | `Some` exactly when `cancel_exact`. Closed (W6): `Some` for the weights of every `z` (`proofs::canc::lemma_cancellation_some`, Lemma 5.4). |
 | `sample_r`, `center` | `rust_sample_r`, `rust_center` | `scheme::sample_r`, `scheme::center` | The draws stay in Rust, in the same order. |
 | `EncAlg` and its methods | `pi_at`, `leg_scale`, `gamma`, `kappa`, `g1_exp`, `g2_exp`, `r1_exp`, `r2_exp` | `encrypt_into`, `EncState::h_row` | Hold for every `dm`, `v` that the public inputs match (`EncAlg::ok`). |
 | `subst_points` | the points `omega^(m-1) ups`, `-ups`, `-omega ups` of `leg_mask` | `forms_subst(-ups / omega)` | Rust now uses `omega^(m-1) ups`; it equals `-ups/omega` as `omega^m = -1`. Same bytes. |
@@ -231,7 +231,18 @@ Conventions:
 
 No inconsistency in `spec/` showed up in W5. The W5 proofs close the open
 notes on `z_w` and item 16. `EncPub::matches` asks `cseq(dm.z)` (it holds for
-`to_qap`, a product of linear factors; W5 does not prove it) and `rho == dm.pts.rho mod q`.
+`to_qap`, a product of linear factors; W6 proves it for `q.spec_qap(s)` in `e2e::lemma_pub_matches`) and `rho == dm.pts.rho mod q`.
+
+## W6: the closed correctness chain (`proofs/`, `e2e.rs`)
+
+| Verus | Spec | Rust | Notes |
+|---|---|---|---|
+| `lemma_has_quot`, `theorem_correctness_full`, `theorem_correctness_full_rust` | `has_quot`, Theorem 5.6 | `Qap::witness_polys` | `has_quot` is no longer a hypothesis. |
+| `theorem_cancel_exact`, `lemma_cancellation_some` | `cancel_exact` | `weights::cancellation` | Lemma 5.4: the divisions by `P(T)` are exact. |
+| `lemma_x0_tie_quot`, `lemma_cross_poly_rust` | `tie_quot`, `cross_poly` | `Cancellation::x0`, `cross` | Rust's scalars times `x_i` are Lean's vectors (D18). |
+| `lemma_quot_unique` | `honest_quot` | `Qap::witness_polys` | The quotients are unique up to `peq` (D12). |
+| `theorem_rust_comb` | `lambda`, `psi` | `comb` | Rust's factored `Comb` (D18). |
+| `enc_exponents`, `dec_exponents`, `roundtrip` | `enc_exp`, `rust_dec_key_exp` | `encrypt_into`, `decrypt_from` | Over exponents; see VERIFICATION.md, "Main theorem". |
 
 ## Differences to close
 
@@ -271,9 +282,10 @@ Each item states the difference, the side that should change, and why.
    cap and adds its failure probability (Hoeffding: at most `2 exp(-800)`) to
    the error. Rust also computes the cap in `f64`, so the exact value is not
    specified. **Change Rust:** compute the cap with an integer square root,
-   so that `is_search_cap` fixes it. **Change the spec (later milestone):** the
+   so that `is_search_cap` fixes it. **Change the spec:** the
    Verus correctness statement assumes `|r(w) - c_w| <= cap`; the probability
-   bound stays a paper result. Lean keeps the uncapped search.
+   bound stays a paper result. Lean keeps the uncapped search. Closed (W6):
+   `theorem_correctness_full_rust` and `e2e::roundtrip` assume `|r(w) - c_w| <= cap`.
 
 5. **Search order.** Lean returns the least `t` in `[-B, B]`; Rust returns
    the `t` of least `|t|`. When `Psi != 0`, `2B + 1 < q` makes the solution
@@ -325,7 +337,9 @@ Each item states the difference, the side that should change, and why.
     solution. Rust requires a Boolean `w` with `w_0 = 1`, checks
     `is_witness`, and fails with `NotWitness` when a division is not exact.
     For a witness both compute the same value. **Change neither;** the
-    correctness statements assume a witness.
+    correctness statements assume a witness. W6: `e2e::dec_exponents` returns `None`
+    for a `w` that is no witness, and `lemma_quot_unique` shows that the quotients of
+    Eq. (4) are unique up to `peq`, so Rust's quotients and Lean's `honestQuot` give the same `Lambda`.
 
 13. **Parameter conditions.** Lean's `Params.Valid` requires `g` odd and
     `U = productsMax + 1`. Rust accepts any `g >= 1` (the toy preset has
@@ -362,5 +376,6 @@ Each item states the difference, the side that should change, and why.
     `Y_i`. Rust keeps only the scalars (`b_w_scalars`, from `z(w)`) and
     pairs them once with `Y_w = sum_i w_i Y_i`. Rust also sums the quotient
     and remainder terms into `P^{key,j}_w`, `P^{oth,j}_w`, `P^{rem,j}_w` first.
-    Both give the same `Lambda` by bilinearity. **Change neither;** a later
-    milestone proves `comb` equal to `lambda` and `psi`.
+    Both give the same `Lambda` by bilinearity. **Change neither.** Closed (W6):
+    `proofs::comb::theorem_rust_comb` proves Rust's factored `Comb` (`rc_lambda`, `rc_psi`)
+    equal to `lambda` and `psi`, and `e2e.rs` computes it over exponents.
