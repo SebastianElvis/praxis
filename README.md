@@ -57,7 +57,7 @@ for the main theorem, its hypotheses, and the trusted base, and
 (psivesely/praxis-lean).
 
 ```sh
-cd crates/praxis-vcore && cargo verus verify   # 1786 verified, 0 errors
+cd crates/praxis-vcore && cargo verus verify   # 2278 verified, 0 errors
 ```
 
 - Main theorem (`e2e::roundtrip`): for every system in shape, every witness `w`,
@@ -69,6 +69,9 @@ cd crates/praxis-vcore && cargo verus verify   # 1786 verified, 0 errors
 - The field arithmetic (Montgomery, constant-time masks, `F_p2`), the NTT, the
   search, the parameter derivation, and the ciphertext parser (no panic, sound,
   complete) are proved.
+- The Groth16 encoder: Lemma 1 (exactness), the bound checks, the constraint encoding of each
+  relation, the tower tables and constants, and the relations each gadget emits
+  (`crates/praxis-groth16/DESIGN.md` section 9 lists what stays a paper argument).
 - Trusted base: Fermat's little theorem for q and p; arkworks groups, pairings,
   MSMs, and serialization; SHAKE256; rayon; the glue in `praxis` that copies limbs
   and calls the verified functions; timing; Verus and Z3.
