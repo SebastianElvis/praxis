@@ -47,7 +47,7 @@ Conventions:
 | `lean_valid` | `Params.Valid` (Params.lean) | conditions of Sec. 5 | — | D13 |
 | `is_pow2`, `clog2`, `log_h` | — | `|H| = 2^ceil(log2 D)` (Sec. 4.4) | `next_power_of_two`, `Params::log_h` | Lean has no domain `H` (D3). |
 | `rust_valid` | — | — | `Params::new` | D13 |
-| `lemma_table4_arith` | the `decide` facts on `Params.main` | Table 4 | test `lambda100_matches_table4` | — |
+| `lemma_table4_arith` | the `decide` facts on `Params.main` | Table 4 | `params_exec::lemma_derive_table4` | — |
 
 ## `spec/grid.rs`: legs and cells
 

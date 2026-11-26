@@ -21,6 +21,7 @@
 //! - `groth16`: proofs for the Groth16 encoder (`praxis-groth16/DESIGN.md`, W7).
 //! - `ntt`, `domain`: the radix-2 NTT and the bit-reversed domain (W3b).
 //! - `ntt`: the radix-2 NTT over `Fr` (forward, inverse, coset) and bit reversal.
+//! - `params_exec`: the parameter derivation of `Params::new`, with all checks (W8).
 //! - `proofs`: Lemma 5.4, Lemma 5.5, Theorem 5.6, and the mask identity (W6).
 //! - `qap_wit`: `witness_polys` and the proofs of Equation (4) and Lemma 4.7.
 //! - `qap`, `qap_wit`: the QAP of a system and the witness quotients (W4).
@@ -49,3 +50,4 @@ pub mod search;
 pub mod spec;
 pub mod proofs;
 pub mod scheme_alg;
+pub mod params_exec;

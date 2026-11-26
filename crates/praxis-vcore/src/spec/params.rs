@@ -48,7 +48,7 @@ pub struct SpecParams {
 /// The values of Table 4. Lean: `Praxis.Params.main` (Praxis/Params.lean),
 /// with the constants of Praxis/Constants.lean. Paper: Table 4.
 /// Rust: `Params::new(shape, &Preset::lambda100())` with shape
-/// `(391693, 1694, 2047)` (test `lambda100_matches_table4`).
+/// `(391693, 1694, 2047)` (`params_exec::lemma_derive_table4`).
 pub open spec fn table4() -> SpecParams {
     SpecParams {
         n_vars: 391693,
@@ -115,7 +115,7 @@ pub open spec fn n_cells(p: SpecParams) -> nat {
 
 /// `omega = c0^((q-1)/n)`, `omega` of order `n`, `omega^m = -1`.
 /// Lean: `Praxis.BetaLaws` (Praxis/Kummer.lean). Paper: Section 5.1.
-/// Rust: `Params::new` (`omega = c0.pow(e)`) and test `lambda100_matches_table4`.
+/// Rust: `Params::new` (`omega = c0.pow(e)`) and `params_exec::lemma_beta`.
 pub open spec fn beta_laws(p: SpecParams) -> bool {
     &&& p.n > 0
     &&& p.omega == fpow(p.c0, ((Q() - 1) / (p.n as int)) as nat)
