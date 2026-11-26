@@ -10,6 +10,8 @@
 //! - `field`: exec field elements in Montgomery form (`Fr` mod q, `Fq` mod p).
 //! - `framing`: the byte format of a ciphertext, with a parser proved
 //!   sound and complete against the spec `encode`.
+//! - `spec`: the transcription of the Lean definitions (milestone W1).
+//! - `proofs`: Lemma 5.4, Lemma 5.5, Theorem 5.6, and the mask identity (W6).
 
 #![allow(non_snake_case)]
 // Spec-only imports look unused to rustc, which erases ghost code.
@@ -21,3 +23,4 @@ pub mod field;
 pub mod framing;
 pub mod math;
 pub mod spec;
+pub mod proofs;
