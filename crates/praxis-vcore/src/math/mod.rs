@@ -1,0 +1,6 @@
+//! Spec-level mathematics on `int`: arithmetic modulo the BN254 primes,
+//! sums over sequences, and polynomials. Other modules add lemmas in their
+//! own files under `math/`.
+
+pub mod modq;
+pub mod poly;

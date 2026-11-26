@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/praxis-bqs", "crates/praxis", "crates/praxis-groth16"]
+members = ["crates/praxis-bqs", "crates/praxis", "crates/praxis-groth16", "crates/praxis-vcore"]
 
 [workspace.package]
 edition = "2021"
@@ -23,6 +23,7 @@ sha3 = "0.10"
 zeroize = { version = "1.8", features = ["derive"] }
 num-bigint = "0.4"
 proptest = "1"
+vstd = "=0.0.0-2026-11-22-0344"
 
 [profile.release]
 debug = 1
