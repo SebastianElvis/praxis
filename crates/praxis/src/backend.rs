@@ -65,6 +65,11 @@ pub trait Backend: Sync + Send + 'static {
     }
     fn fp_key<R: Rng>(rng: &mut R) -> Self::FpKey;
     fn fingerprint(n: &Self::Name, key: &Self::FpKey) -> u64;
+    /// The verified search (`praxis_vcore::search::search`), if the backend
+    /// has one. `None` means: use the fast path of [`crate::search::search`].
+    fn search_override(_lambda: &Self::Gt, _psi: &Self::Gt, _bound: u128, _b_bar: u64) -> Option<Option<i128>> {
+        None
+    }
 
     fn g1_write(p: &Self::G1, out: &mut Vec<u8>);
     fn g2_write(p: &Self::G2, out: &mut Vec<u8>);
@@ -160,6 +165,19 @@ impl Backend for Clear {
     }
     fn fingerprint(n: &Fr, key: &u64) -> u64 {
         n.into_bigint().0[0] ^ key
+    }
+    /// The verified search over the exponent model. Its result equals the
+    /// spec `rust_search` (praxis-vcore `search.rs`).
+    fn search_override(lambda: &Fr, psi: &Fr, bound: u128, b_bar: u64) -> Option<Option<i128>> {
+        use ark_std::rand::SeedableRng;
+        use praxis_vcore::search::{search, ClearElem};
+        if bound > 1 << 100 || b_bar > u32::MAX as u64 {
+            return None;
+        }
+        // The verified `Fr` holds the same Montgomery limbs as arkworks.
+        let elem = |x: &Fr| ClearElem { x: praxis_vcore::field::fr::Fr { l: (x.0).0 } };
+        let key: u64 = rand_chacha::ChaCha20Rng::from_entropy().gen();
+        Some(search(&elem(lambda), &elem(psi), &key, bound, b_bar))
     }
     fn g1_write(p: &Fr, out: &mut Vec<u8>) {
         p.serialize_compressed(out).unwrap();

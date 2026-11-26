@@ -13,6 +13,7 @@
 //! - `domain`: the bit-reversed domain `H`, its aligned blocks, vanishing
 //! - `framing`: the byte format of a ciphertext, with a parser proved
 //! - `groth16`: proofs for the Groth16 encoder (`praxis-groth16/DESIGN.md`).
+//! - `search`: the baby-step giant-step search of `Dec`, generic over the group.
 //! - `ntt`: the radix-2 NTT over `Fr` (forward, inverse, coset) and bit reversal.
 
 #![allow(non_snake_case)]
@@ -29,4 +30,5 @@ pub mod math;
 pub mod domain;
 pub mod ntt;
 pub mod ring;
+pub mod search;
 pub mod spec;

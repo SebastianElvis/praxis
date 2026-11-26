@@ -32,6 +32,20 @@ cargo build --release         # normal build (ghost code is erased)
 - `praxis::io::from_bytes` and `praxis::stream` call these functions.
   The decoding of group elements (arkworks) stays outside Verus.
 
+## The decryption search (`search.rs`, W6)
+
+- `SearchGroup` is a group with `dlog` mod q, exec `add`, `neg`, `sub`, `scalar_mul`, `eq`, `name`,
+  and `fingerprint`. Two elements have the same name if and only if `dlog(a) == ±dlog(b)`.
+  The fingerprint is any function of the name and the key.
+- `search` builds the baby table (`merge_sort`, proved sorted and a permutation), finds candidates
+  by `lower_bound`, and checks each candidate in full. Giant steps run outward from `j = 0`.
+- Theorem: `opt_int(search(lambda, psi, key, bound, b_bar)) == rust_search(lambda.dlog(), psi.dlog(), bound)`
+  for every `b_bar <= 2^32 - 1` (0 acts as 1) and `bound <= 2^100`. `lemma_unique` gives one
+  solution in `[-bound, bound]` when `2 bound + 1 < q`, so the first match is the least `|t|`.
+- `ClearElem` is the instance for the exponent model (name: `a^2`). `praxis::backend::Clear`
+  calls `search` through `Backend::search_override`. BN254 keeps the fast path (trace recurrence,
+  parallel rounds), which tests check.
+
 ## Modules
 
 - `math/ntt_spec.rs`: field laws, sums, `peval` lemmas, roots of unity, the recursive DFT `dft` (`lemma_dft_eval`, `lemma_dft_inv`), and bit reversal.
