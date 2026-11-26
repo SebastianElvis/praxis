@@ -8,8 +8,11 @@
 //! - `math`: spec functions on mathematical integers (arithmetic mod q and
 //!   mod p, sums, polynomials) and their lemmas.
 //! - `field`: exec field elements in Montgomery form (`Fr` mod q, `Fq` mod p).
-//! - `framing`: the byte format of a ciphertext, with a parser proved
+//!   polynomials, and evaluation and interpolation on prefixes.
 //!   sound and complete against the spec `encode`.
+//! - `domain`: the bit-reversed domain `H`, its aligned blocks, vanishing
+//! - `framing`: the byte format of a ciphertext, with a parser proved
+//! - `ntt`: the radix-2 NTT over `Fr` (forward, inverse, coset) and bit reversal.
 
 #![allow(non_snake_case)]
 // Spec-only imports look unused to rustc, which erases ghost code.
@@ -21,5 +24,7 @@ pub mod ext;
 pub mod field;
 pub mod framing;
 pub mod math;
+pub mod domain;
+pub mod ntt;
 pub mod ring;
 pub mod spec;
