@@ -277,6 +277,8 @@ pub open spec fn u2_(p: SpecParams, v: Forms, x: Seq<int>, cc: SpecCoins) -> int
 }
 
 /// The cancellation term in the shape of `mtot`.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 proof fn lemma_cancel_mtot(p: SpecParams, v: Forms, x: Seq<int>, cc: SpecCoins)
     requires grid_ok(p), beta_laws(p),
     ensures

@@ -9,7 +9,9 @@ use crate::params::Params;
 use ark_bn254::Fr;
 use ark_ff::BigInt;
 use praxis_vcore::field::fr::Fr as VFr;
+use praxis_vcore::qap::{VConstraint, VProduct};
 use praxis_vcore::scheme_alg::Prm;
+use praxis_bqs::{Constraint, LinComb};
 use zeroize::Zeroize;
 
 pub fn to_v(x: &Fr) -> VFr {
@@ -77,5 +79,17 @@ pub fn prm_ext(ext: &Ext, k1: usize, k2: usize) -> Prm {
         delta: 0,
         j2: 1,
         delta2: 0,
+    }
+}
+
+fn lin_to_v(l: &LinComb) -> Vec<(u32, VFr)> {
+    l.0.iter().map(|(i, c)| (*i, to_v(c))).collect()
+}
+
+/// A constraint of a BQS as a vcore constraint.
+pub fn constraint_to_v(c: &Constraint) -> VConstraint {
+    VConstraint {
+        products: c.products.iter().map(|p| VProduct { a: lin_to_v(&p.a), b: lin_to_v(&p.b) }).collect(),
+        c: lin_to_v(&c.c),
     }
 }

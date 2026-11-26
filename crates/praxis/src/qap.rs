@@ -9,19 +9,24 @@
 //!
 //! The polynomials `A_i`, `B_i` are never stored. Encryption needs their
 //! values at `tau`, and decryption needs `A_w = sum w_i A_i` and `B_w`.
+//!
+//! Every computation calls the verified `praxis_vcore::qap::Qap` (see
+//! `praxis-vcore/VERIFICATION.md`). This file converts the values and
+//! streams the constraints of the system to it.
 
-use crate::domain::{inverses, Block, BitRevDomain};
+use crate::domain::{BitRevDomain, Block};
 use crate::error::{Error, Result};
 use crate::params::Params;
+use crate::vbridge::{constraint_to_v, from_v, from_v_vec, to_v};
 use ark_bn254::Fr;
-use ark_ff::{FftField, Field, One, Zero};
-use ark_poly::{EvaluationDomain, Radix2EvaluationDomain};
-use praxis_bqs::{Constraint, System};
-use rayon::prelude::*;
+use praxis_bqs::System;
+use praxis_vcore::qap as vq;
+use vstd::prelude::Ghost;
 
-#[derive(Clone, Debug)]
 pub struct Qap {
     pub dom: BitRevDomain,
+    /// The verified QAP.
+    pub v: vq::Qap,
     pub n_vars: usize,
     pub n_c: usize,
     pub nu: usize,
@@ -35,6 +40,12 @@ pub struct Qap {
     pub rho: Fr,
     /// `Z(rho) = prod_{p in P, p != rho} (rho - p)`.
     pub z_rho: Fr,
+}
+
+impl std::fmt::Debug for Qap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Qap").field("n_vars", &self.n_vars).field("n_c", &self.n_c).field("nu", &self.nu).field("d", &self.d).finish()
+    }
 }
 
 /// The quotients and the remainder of a witness (Equation (4)).
@@ -52,209 +63,80 @@ impl Qap {
     pub fn new(p: &Params) -> Self {
         let dom = BitRevDomain::new(p.log_h);
         let n_c = p.n_constraints();
-        let d = p.d;
-        let blocks_p = dom.blocks(0, d);
-        let blocks_p0 = dom.blocks(p.nu * n_c, d);
-        let blocks_q = dom.blocks(d, dom.size);
-        let rho = dom.elem(d - 1);
-        let mut q = Self { dom, n_vars: p.n_vars(), n_c, nu: p.nu, d, blocks_p, blocks_p0, blocks_q, rho, z_rho: Fr::zero() };
-        q.z_rho = q.z_prime_p(rho);
-        q
+        let v = vq::Qap::new(p.log_h as usize, to_v(&dom.gen), p.n_vars(), n_c, p.nu).expect("valid QAP shape and domain");
+        let conv = |bs: &Vec<praxis_vcore::domain::Block>| -> Vec<Block> {
+            bs.iter().map(|b| Block { start: b.start, log: b.log as u32, delta: from_v(&b.delta), c: from_v(&b.c) }).collect()
+        };
+        let (blocks_p, blocks_p0, blocks_q) = (conv(&v.blocks_p), conv(&v.blocks_p0), conv(&v.blocks_q));
+        let (rho, z_rho) = (from_v(&v.rho), from_v(&v.z_rho));
+        Self { dom, n_vars: p.n_vars(), n_c, nu: p.nu, d: v.d, v, blocks_p, blocks_p0, blocks_q, rho, z_rho }
     }
 
     pub fn pos_prod(&self, t: usize, f: usize) -> usize {
-        t * self.nu + f
+        assert!(t < self.n_c && f < self.nu);
+        self.v.pos_prod(t, f)
     }
     pub fn pos_d(&self, j: usize) -> usize {
-        self.nu * self.n_c + j
+        assert!(j <= self.n_vars);
+        self.v.pos_d(j)
     }
 
     /// `Z_P(x) = Z(x) (x - rho)`, the vanishing polynomial of all `D` points.
     pub fn z_p(&self, x: Fr) -> Fr {
-        BitRevDomain::vanishing_eval(&self.blocks_p, x)
+        from_v(&self.v.z_p(&to_v(&x)))
     }
     /// `Z_0(x)`, the vanishing polynomial of `d_0..d_N, rho`.
     pub fn z0(&self, x: Fr) -> Fr {
-        BitRevDomain::vanishing_eval(&self.blocks_p0, x)
+        from_v(&self.v.z0(&to_v(&x)))
     }
     /// `Z(x)` for `x != rho`.
     pub fn z(&self, x: Fr) -> Fr {
-        self.z_p(x) * (x - self.rho).inverse().expect("x != rho")
+        assert!(x != self.rho, "x != rho");
+        from_v(&self.v.z(&to_v(&x)))
     }
     /// `L_rho(x) = Z(x) / Z(rho)`.
     pub fn l_rho(&self, x: Fr) -> Fr {
-        self.z(x) * self.z_rho.inverse().unwrap()
-    }
-    /// `Z_P'(p)` for `p` in `P`: `|H| / (p Q(p))` with `Q` the vanishing
-    /// polynomial of `H \ P`.
-    fn z_prime_p(&self, p: Fr) -> Fr {
-        let q = BitRevDomain::vanishing_eval(&self.blocks_q, p);
-        Fr::from(self.dom.size as u64) * (p * q).inverse().unwrap()
+        assert!(x != self.rho, "x != rho");
+        from_v(&self.v.l_rho(&to_v(&x)))
     }
 
     /// The Lagrange values `L_p(tau)` for every position `p < D`.
     pub fn lagrange_at(&self, tau: Fr) -> Vec<Fr> {
-        let zp_tau = self.z_p(tau);
-        assert!(!zp_tau.is_zero(), "tau must not be an evaluation point");
-        let pts = self.dom.elems(self.d);
-        let diffs: Vec<Fr> = pts.par_iter().map(|p| tau - p).collect();
-        let inv = inverses(&diffs);
-        let h_inv = Fr::from(self.dom.size as u64).inverse().unwrap();
-        pts.par_iter()
-            .zip(inv.par_iter())
-            .map(|(p, i)| {
-                // L_p(tau) = Z_P(tau) / ((tau - p) Z_P'(p)) = Z_P(tau) p Q(p) / (|H| (tau - p)).
-                let q = BitRevDomain::vanishing_eval(&self.blocks_q, *p);
-                zp_tau * p * q * h_inv * i
-            })
-            .collect()
+        from_v_vec(&self.v.lagrange_at(&to_v(&tau)).expect("tau must not be an evaluation point"))
     }
 
     /// `(A_i(tau))_i` and `(B_i(tau))_i` for `i in [0, N]`.
     pub fn ab_at<S: System + ?Sized>(&self, sys: &S, tau: Fr) -> (Vec<Fr>, Vec<Fr>) {
-        let lag = self.lagrange_at(tau);
-        let n1 = self.n_vars + 1;
-        // One accumulator pair per chunk of constraints, then a sum.
-        let n_chunks = (rayon::current_num_threads() * 2).min(self.n_c).max(1);
-        let per = self.n_c.div_ceil(n_chunks);
-        let parts: Vec<(Vec<Fr>, Vec<Fr>)> = (0..n_chunks)
-            .into_par_iter()
-            .map(|ch| {
-                let mut a = vec![Fr::zero(); n1];
-                let mut b = vec![Fr::zero(); n1];
-                for t in ch * per..((ch + 1) * per).min(self.n_c) {
-                    let c = sys.constraint(t);
-                    assert!(c.products.len() < self.nu, "constraint has too many products");
-                    for (f, pr) in c.products.iter().enumerate() {
-                        let pos = self.pos_prod(t, f);
-                        let l = lag[pos];
-                        let za = self.z0(self.dom.elem(pos)) * l;
-                        for &(i, v) in &pr.a.0 {
-                            a[i as usize] += za * v;
-                        }
-                        for &(i, v) in &pr.b.0 {
-                            b[i as usize] += l * v;
-                        }
-                    }
-                    let pos = self.pos_prod(t, c.products.len());
-                    let l = lag[pos];
-                    a[0] += self.z0(self.dom.elem(pos)) * l;
-                    for &(i, v) in &c.c.0 {
-                        b[i as usize] -= l * v;
-                    }
-                }
-                (a, b)
-            })
-            .collect();
-        let mut a = vec![Fr::zero(); n1];
-        let mut b = vec![Fr::zero(); n1];
-        for (pa, pb) in &parts {
-            a.par_iter_mut().zip(pa.par_iter()).for_each(|(x, y)| *x += y);
-            b.par_iter_mut().zip(pb.par_iter()).for_each(|(x, y)| *x += y);
-        }
-        // d_j for j in [N]: A = e_j - e_0, B = e_j.
-        for j in 1..=self.n_vars {
-            let l = lag[self.pos_d(j)];
-            a[j] += l;
-            a[0] -= l;
-            b[j] += l;
-        }
-        // d_0: A = 0, B = e_0.
-        b[0] += lag[self.pos_d(0)];
-        // rho: A = e_0, B = e_0.
-        let l = lag[self.d - 1];
-        a[0] += l;
-        b[0] += l;
-        (a, b)
+        let get = |t: usize| constraint_to_v(&sys.constraint(t));
+        let (a, b) = self
+            .v
+            .ab_at(&get, Ghost::assume_new(), &to_v(&tau))
+            .expect("constraint has too many products, or tau is an evaluation point");
+        (from_v_vec(&a), from_v_vec(&b))
     }
 
     /// Values of `A_w`, `B_w` on all `D` points, and of the remainder
     /// `R_w` on the `nu n_c` coset points.
     pub fn witness_values<S: System + ?Sized>(&self, sys: &S, w: &[bool]) -> (Vec<Fr>, Vec<Fr>, Vec<Fr>) {
-        let mut av = vec![Fr::zero(); self.d];
-        let mut bv = vec![Fr::zero(); self.d];
-        let mut rv = vec![Fr::zero(); self.nu * self.n_c];
-        let nu = self.nu;
-        av[..nu * self.n_c]
-            .par_chunks_mut(nu)
-            .zip(bv[..nu * self.n_c].par_chunks_mut(nu))
-            .zip(rv.par_chunks_mut(nu))
-            .enumerate()
-            .for_each(|(t, ((a, b), r))| {
-                let c: Constraint = sys.constraint(t);
-                for (f, pr) in c.products.iter().enumerate() {
-                    let (x, y) = (pr.a.eval_bool(w), pr.b.eval_bool(w));
-                    a[f] = self.z0(self.dom.elem(self.pos_prod(t, f))) * x;
-                    b[f] = y;
-                    r[f] = x * y;
-                }
-                let f = c.products.len();
-                let cw = c.c.eval_bool(w);
-                a[f] = self.z0(self.dom.elem(self.pos_prod(t, f)));
-                b[f] = -cw;
-                r[f] = -cw;
-            });
-        let one = Fr::one();
-        for j in 1..=self.n_vars {
-            let x = if w[j] { one } else { Fr::zero() };
-            av[self.pos_d(j)] = x - one;
-            bv[self.pos_d(j)] = x;
-        }
-        bv[self.pos_d(0)] = one;
-        av[self.d - 1] = one;
-        bv[self.d - 1] = one;
-        (av, bv, rv)
+        let get = |t: usize| constraint_to_v(&sys.constraint(t));
+        let (av, bv, rv) = self.v.witness_values(&get, Ghost::assume_new(), w).expect("w has N + 1 entries and w_0 = 1");
+        (from_v_vec(&av), from_v_vec(&bv), from_v_vec(&rv))
     }
 
     /// The quotients `h_key`, `h_oth` and the remainder `R_w` of a witness.
     pub fn witness_polys<S: System + ?Sized>(&self, sys: &S, w: &[bool]) -> Result<WitnessPolys> {
-        let (av, bv, rv) = self.witness_values(sys, w);
-        let a = self.dom.interpolate_prefix(&av);
-        let b = self.dom.interpolate_prefix(&bv);
-        let r = self.dom.interpolate_prefix(&rv);
-        // R_w must be allowed: no exponent divisible by nu.
-        if r.iter().step_by(self.nu).any(|c| !c.is_zero()) {
-            return Err(Error::NotWitness);
+        let get = |t: usize| constraint_to_v(&sys.constraint(t));
+        match self.v.witness_polys(&get, Ghost::assume_new(), w) {
+            None => Err(Error::NotWitness),
+            Some((hk, ho, r)) => Ok(WitnessPolys { h_key: from_v_vec(&hk), h_oth: from_v_vec(&ho), r_w: from_v_vec(&r) }),
         }
-        let size = self.dom.size;
-        let coset = Radix2EvaluationDomain::<Fr>::new(size).unwrap().get_coset(Fr::GENERATOR).unwrap();
-        let ev = |f: &[Fr]| {
-            let mut v = f.to_vec();
-            v.resize(size, Fr::zero());
-            coset.fft_in_place(&mut v);
-            v
-        };
-        let (ae, be, re) = (ev(&a), ev(&b), ev(&r));
-        let pts: Vec<Fr> = coset.elements().collect();
-        let zp: Vec<Fr> = pts.par_iter().map(|x| self.z_p(*x)).collect();
-        let zp_inv = inverses(&zp);
-        let xr: Vec<Fr> = pts.par_iter().map(|x| (*x - self.rho) * self.z_rho).collect();
-        let xr_inv = inverses(&xr);
-        let (mut hk, mut ho): (Vec<Fr>, Vec<Fr>) = (0..size)
-            .into_par_iter()
-            .map(|i| {
-                let x = pts[i];
-                let num = ae[i] * be[i] - self.z0(x) * re[i];
-                let base = num * zp_inv[i];
-                // h_key = (AB - Z0 R) / Z_P - L_rho / Z_P, with L_rho / Z_P = 1 / ((x - rho) Z(rho)).
-                // h_oth = (AB - Z0 R) (x - rho) / Z_P.
-                (base - xr_inv[i], base * (x - self.rho))
-            })
-            .unzip();
-        coset.ifft_in_place(&mut hk);
-        coset.ifft_in_place(&mut ho);
-        if hk[self.d - 1..].iter().any(|c| !c.is_zero()) || ho[self.d..].iter().any(|c| !c.is_zero()) {
-            return Err(Error::NotWitness);
-        }
-        hk.truncate(self.d - 1);
-        ho.truncate(self.d);
-        Ok(WitnessPolys { h_key: hk, h_oth: ho, r_w: r })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ark_ff::{Field, One, Zero};
     use crate::ext::Ext;
     use crate::params::Preset;
     use ark_ff::UniformRand;
@@ -361,7 +243,7 @@ mod tests {
             return false;
         }
         // P_W - Z_0 R must vanish on P \ {rho}.
-        let z0 = BitRevDomain::vanishing_coeffs(&q.blocks_p0);
+        let z0 = q.dom.vanishing_coeffs(&q.blocks_p0);
         let z0r = e.mul_full(&z0, &r);
         for pos in 0..q.d - 1 {
             let p = q.dom.elem(pos);

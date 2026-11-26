@@ -687,6 +687,7 @@ dependencies = [
  "rand_chacha",
  "rayon",
  "sha3",
+ "vstd",
  "zeroize",
 ]
 

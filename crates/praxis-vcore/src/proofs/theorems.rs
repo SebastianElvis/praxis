@@ -84,6 +84,8 @@ pub proof fn theorem_mask_identity(p: SpecParams, v: Forms, x: Seq<int>, cc: Spe
 /// `Lambda = xi_key(x) kappa + r(x) Psi`, `Psi = y(x) sum_c gamma_c xi_c(x)`,
 /// `Lambda^alpha = alpha Lambda`, `Psi^alpha = alpha Psi`.
 /// Lean: `Praxis.Proofs.DecryptionAlgebra.decryption_lambda`, `decryption_psi`.
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 pub proof fn theorem_honest_combination(p: SpecParams, dm: SpecQap, s: SpecSystem, v: Forms, x: Seq<int>, cc: SpecCoins)
     requires
         lean_valid(p), beta_laws(p), valid_qap(p, dm, s), forms_ok(p, v),
@@ -98,9 +100,16 @@ pub proof fn theorem_honest_combination(p: SpecParams, dm: SpecQap, s: SpecSyste
         &&& ct.gt == fmul(cc.alpha, kappa(p, dm, cc))
     }),
 {
+    hide(lambda);
+    hide(psi);
+    hide(valid_qap);
+    hide(lean_valid);
+    hide(is_witness);
+    hide(has_quot);
     lemma_coins_ok(p, dm, cc);
     lemma_lambda_formula(p, dm, s, v, x, cc, false);
     lemma_lambda_formula(p, dm, s, v, x, cc, true);
+    assert(x.len() == p.n_vars + 1) by { reveal(is_witness); }
     lemma_rx_rof(p, x, cc);
     let y = yx(p, x, cc);
     lemma_fsum_canon(p.n_vars + 1, |i: int| fmul(coef(x, i), cc.y[i]));
