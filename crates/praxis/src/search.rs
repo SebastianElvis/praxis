@@ -176,7 +176,7 @@ pub fn search<B: Backend>(lambda: &B::Gt, psi: &B::Gt, bound: u128, b_bar: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{Bn254Backend, Clear};
+    use crate::backend::Bn254Backend;
     use ark_bn254::Fr;
     use ark_ff::UniformRand;
     use ark_std::test_rng;
@@ -196,10 +196,6 @@ mod tests {
         assert_eq!(search::<B>(&psi, &B::gt_zero(), 10, 3).0, None);
     }
 
-    #[test]
-    fn clear_search() {
-        check::<Clear>(Fr::rand(&mut test_rng()));
-    }
 
     #[test]
     fn bn254_search() {

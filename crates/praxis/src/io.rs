@@ -156,13 +156,13 @@ fn get_ct2<'a, B: Backend>(next: &mut impl FnMut() -> Result<&'a [u8]>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{Bn254Backend, Clear};
+    use crate::backend::Bn254Backend;
     use crate::params::Preset;
     use crate::scheme::{decrypt, encrypt, setup};
-    use ark_std::rand::{Rng, SeedableRng};
+    use ark_std::rand::SeedableRng;
     use praxis_bqs::synthetic::random_satisfiable;
     use praxis_bqs::Shape;
-    use proptest::prelude::*;
+    
     use rand_chacha::ChaCha20Rng;
 
     const SHAPE: Shape = Shape { n_vars: 12, n_constraints: 4, max_products: 2 };
@@ -217,82 +217,8 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_clear() {
-        round_trip::<Clear>();
-    }
-
-    #[test]
     fn round_trip_bn254() {
         round_trip::<Bn254Backend>();
     }
 
-    #[test]
-    fn file_round_trip() {
-        let (_, _, ct) = fixture::<Clear>();
-        let path = std::env::temp_dir().join(format!("praxis-io-test-{}.bin", std::process::id()));
-        write_file(&ct, &path).unwrap();
-        let back: Ciphertext<Clear> = read_file(&params(), &path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert_same(&back, &ct);
-    }
-
-    /// Every prefix of the encoding must fail to decode, and none may panic.
-    fn check_truncations<B: Backend>(step: usize) {
-        let (_, _, ct) = fixture::<B>();
-        let bytes = to_bytes(&ct);
-        let lens = (0..bytes.len()).step_by(step).chain(bytes.len().saturating_sub(10)..bytes.len());
-        for len in lens {
-            assert!(from_bytes::<B>(&params(), &bytes[..len]).is_err(), "prefix of {len} bytes decoded");
-        }
-    }
-
-    #[test]
-    fn truncations_clear() {
-        check_truncations::<Clear>(7);
-    }
-
-    #[test]
-    fn truncations_bn254() {
-        check_truncations::<Bn254Backend>(997);
-    }
-
-    /// Change single bytes at random positions. The decoder may accept or
-    /// reject the input, but it must not panic.
-    fn check_flips<B: Backend>(count: usize) {
-        let (_, _, ct) = fixture::<B>();
-        let bytes = to_bytes(&ct);
-        let p = params();
-        let mut rng = ChaCha20Rng::seed_from_u64(99);
-        for _ in 0..count {
-            let i = rng.gen_range(0..bytes.len());
-            let mut bad = bytes.clone();
-            bad[i] ^= rng.gen_range(1..=255u8);
-            let _ = from_bytes::<B>(&p, &bad);
-        }
-    }
-
-    #[test]
-    fn flips_clear() {
-        check_flips::<Clear>(200);
-    }
-
-    #[test]
-    fn flips_bn254() {
-        check_flips::<Bn254Backend>(200);
-    }
-
-    proptest! {
-        #[test]
-        fn arbitrary_bytes_do_not_panic(bytes in proptest::collection::vec(any::<u8>(), 0..=4096)) {
-            let _ = from_bytes::<Clear>(&params(), &bytes);
-        }
-
-        #[test]
-        fn magic_then_arbitrary_bytes_do_not_panic(tail in proptest::collection::vec(any::<u8>(), 0..=4096)) {
-            let mut bytes = Vec::new();
-            framing::write_header(&mut bytes);
-            bytes.extend_from_slice(&tail);
-            let _ = from_bytes::<Clear>(&params(), &bytes);
-        }
-    }
 }

@@ -334,7 +334,7 @@ impl<B: Backend, R: Read> Source<B> for ReaderSource<R> {
 
 #[cfg(test)]
 mod tests {
-    use crate::backend::{Bn254Backend, Clear};
+    use crate::backend::Bn254Backend;
     use crate::io::to_bytes;
     use crate::scheme::{decrypt_from_reader, encrypt, encrypt_to_writer, setup};
     use crate::{Backend, Error, Preset};
@@ -367,11 +367,6 @@ mod tests {
         let mut longer = streamed.clone();
         longer.push(0);
         assert!(matches!(decrypt_from_reader::<B, _, _>(&pp, &longer[..], &w), Err(Error::Malformed(_))));
-    }
-
-    #[test]
-    fn stream_clear() {
-        check::<Clear>();
     }
 
     #[test]

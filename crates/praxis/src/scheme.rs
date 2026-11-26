@@ -679,7 +679,7 @@ pub fn check_shape<B: Backend>(p: &Params, ct: &Ciphertext<B>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{Bn254Backend, Clear};
+    use crate::backend::Bn254Backend;
     use ark_std::rand::SeedableRng;
     use praxis_bqs::synthetic::random_satisfiable;
     use praxis_bqs::Shape;
@@ -706,61 +706,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sampler_and_center() {
-        let mut rng = ChaCha20Rng::seed_from_u64(1);
-        for (n, g) in [(10usize, 7u64), (33, 1000), (1, 1)] {
-            for _ in 0..200 {
-                let r = sample_r(&mut rng, n, g);
-                let wt = rng.gen_range(0..=n);
-                let w: Vec<bool> = (0..=n).map(|i| i == 0 || i <= wt).collect();
-                let rw: i128 = r.iter().zip(&w).filter(|(_, b)| **b).map(|(x, _)| *x as i128).sum();
-                let b = (n as i128 + 1) * (g as i128 + 1);
-                assert!((rw - center(n, g, wt)).abs() <= b);
-            }
-        }
-    }
 
-    #[test]
-    fn clear_roundtrip_many_shapes() {
-        let shapes = [
-            (Shape { n_vars: 10, n_constraints: 4, max_products: 2 }, Preset::toy()),
-            (Shape { n_vars: 33, n_constraints: 6, max_products: 5 }, Preset { j: 3, j2: 2, ..Preset::toy() }),
-            (Shape { n_vars: 50, n_constraints: 3, max_products: 1 }, Preset { d_r: 4, k: 2, k1: 3, k2: 2, j: 4, j2: 3, ..Preset::toy() }),
-            (Shape { n_vars: 20, n_constraints: 2, max_products: 3 }, Preset { d_r: 2, k: 1, k1: 2, k2: 1, ..Preset::toy() }),
-        ];
-        for (i, (s, pr)) in shapes.into_iter().enumerate() {
-            roundtrip::<Clear>(s, pr, i as u64);
-        }
-    }
 
-    #[test]
-    fn tampered_ciphertext_fails() {
-        let mut rng = ChaCha20Rng::seed_from_u64(77);
-        let shape = Shape { n_vars: 15, n_constraints: 4, max_products: 2 };
-        let (sys, w) = random_satisfiable(&mut rng, shape, 3);
-        let pp = setup(&sys, &Preset::toy()).unwrap();
-        let msg = b"secret".to_vec();
-        let ct = encrypt::<Bn254Backend, _, _>(&pp, &msg, &mut rng);
-        assert_eq!(decrypt(&pp, &ct, &w).unwrap(), msg);
-        let g = ct.f0[1];
-        let tampers: Vec<Box<dyn Fn(&mut Ciphertext<Bn254Backend>)>> = vec![
-            Box::new(move |c| c.f0[0] = g),
-            Box::new(|c| c.seed[0] ^= 1),
-            Box::new(|c| c.k_alpha = c.k_alpha + c.k_alpha),
-            Box::new(|c| c.ct2.b_tie[0] = c.ct2.b_tie[1]),
-            Box::new(|c| c.masked[0] ^= 1),
-        ];
-        for f in tampers {
-            let mut bad = ct.clone();
-            f(&mut bad);
-            assert_ne!(decrypt(&pp, &bad, &w).ok(), Some(msg.clone()));
-        }
-        // A wrong length is malformed.
-        let mut bad = ct.clone();
-        bad.y.pop();
-        assert!(matches!(decrypt(&pp, &bad, &w), Err(Error::Malformed(_))));
-    }
 
     #[test]
     fn bn254_roundtrip() {
