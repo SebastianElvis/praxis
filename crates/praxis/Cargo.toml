@@ -7,6 +7,8 @@ description = "Praxis: practical witness encryption for NP (Tse, Vanjani, Vesely
 
 [dependencies]
 praxis-bqs = { path = "../praxis-bqs" }
+praxis-vcore = { path = "../praxis-vcore" }
+vstd.workspace = true
 ark-ff.workspace = true
 ark-ec.workspace = true
 ark-poly.workspace = true

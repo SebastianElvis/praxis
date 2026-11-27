@@ -55,9 +55,9 @@ when `q | E`. Let `E_abs = max(S_max, (2^K - 1) p)`. Then `|E| <= E_abs`,
 so `E = l q` with `|l| <= Lambda := floor(E_abs / q)`.
 
 This constraint alone is not sound. Example: set the product to
-`z' = x y - q (mod p)`. Then `S = k p + q` for some `k`, and `E = q`. The
-test `grouped_mod_m_rejects_q_shift_cheat` builds this cheat. It
-satisfies the mod-q constraint, and the group constraint rejects it.
+`z' = x y - q (mod p)`. Then `S = k p + q` for some `k`, and `E = q`. This
+cheat satisfies the mod-q constraint. The group constraint rejects it
+(`theorem_group_sound`, section 9).
 
 ### 2.4 One constraint per group of relations (mod M)
 
@@ -73,7 +73,8 @@ The group constraint replaces each constant `c` of relation `i` by
 the constraint reads `G - j M = 0` in `F_q`. Products of different
 relations with the same left limb share one BQS product.
 
-Bounds (the builder asserts each one, in `group_params` and `enforce`):
+Bounds (the builder checks each one with the Verus-verified checkers
+`group_params` and `rel_check` of `praxis-vcore`, see section 9):
 
 - (B1) `0 <= G <= G_max := em (M - 1)`, where `em` counts all terms of
   the group (each residue is at most `M - 1`).
@@ -297,9 +298,9 @@ removes terms.
   `w[0] = true`.
 - `Groth16Bqs::decode(&w) -> Proof<Bn254>`.
 - `Groth16Bqs::count_nonzeros() -> u64` (exact, by expansion).
-- `builder`, `gadgets`, `native` and `consts` are public for tests. The
-  full `F_p12` gadgets, `g2_subgroup_check` and `bits_exclusive` are not
-  used by the encoder; the gadget tests still cover them.
+- `builder`, `gadgets`, `native` and `consts` are public for tests.
+  `g2_subgroup_check` and `bits_exclusive` are not used by the encoder;
+  the gadget tests and the proofs still cover them.
 
 ## 8. Limits
 
@@ -311,4 +312,183 @@ removes terms.
   arkworks), `#E'(F_p2) = r (2p - r)`, and `FE . f` is the arkworks
   pairing. Tests check each fact numerically. The code asserts the
   integer facts (`r | lambda`, `gcd(N, n2) = r`, `gcd(lambda, h_Q) = 1`,
-  `n2` odd, `6x^2 = p - r`, and every carry bound).
+  `n2` odd, `6x^2 = p - r`, and every carry bound). Verus also checks
+  these facts and Lemma 1 (section 9).
+
+## 9. Machine-checked parts
+
+Verus checks these parts (`crates/praxis-vcore/src/groth16/`, no
+`external_body`, no new axiom):
+
+- `exact.rs`, Lemma 1 over `int`. `lemma_rel_carry` (2.3): `q | E`,
+  `|E| <= E_abs` and `E_abs < (Lambda + 1) q` give `E = l q` with
+  `|l| <= Lambda`. `lemma_group_exact` (2.4): the hypotheses of the
+  proof above give every `E_i = 0`. `lemma_rel_holds`: `E = 0` and
+  `S = R (mod p)` give `R = 0 (mod p)`. The proof needs only `|P| < M`;
+  `M > 2 P_max` is stronger.
+- `bounds.rs`, exec checkers that the builder calls (it panics if a
+  check fails). `group_params` computes `s_i`, `mu` and `J` as before
+  and returns `Some` only if the hypotheses of Lemma 1 hold
+  (`group_ok`); it also proves `G_max / M < 2^J`. `rel_bound_ok` checks
+  `E_abs < (Lambda + 1) q` and `S_max < 2^K p`. A test compares
+  `group_params` with the old `num-bigint` code.
+- `algebra.rs`, in a model of the tower over `int` (relations mod `p`):
+  `u^2 = -1` and the ring laws of `F_p2`; the conjugate is
+  multiplicative and `p = 3 (mod 4)`; commutativity and bilinearity of
+  `F_p6` and `x (v y) = v (x y)`; the class product, square (with
+  `t != 0`), line pair and inverse identities of 3.1, and their
+  degenerate cases (`t1^2 = v`, `ba^2 v = 1`); in
+  `Z[psi]/(psi^2 - t psi + p)` the formulas for `psi^3`, `a`, `b` and
+  `N` of section 4; by `compute` on the BN254 constants:
+  `t - 1 = 6x^2`, `n2` odd, `gcd(N, n2) = r`, `r | lambda`,
+  `r | p^6 + 1`, `gcd(lambda, (p^6 + 1) / r) = 1`; a common divisor of
+  `N` and `n2` divides `r`.
+
+### 9.1 The encoding of a relation (W7)
+
+The builder calls verified exec code for every constraint and every
+bound. `Circuit::rel_constraint` calls `encode_cons::rel_cons`,
+`Circuit::group_constraint` calls `encode_grp::group_cons`, and
+`Builder::enforce` calls `encode_cons::rel_tcount` and
+`encode_cons::rel_check`. The builder gives a relation as a `VRel`: atoms
+as bit ranges, coefficients as canonical limbs (`into_bigint`). The
+output `Fr` limbs are copied into arkworks `Fr` (the same Montgomery form).
+The encoder rejects a coefficient that is not below `p` and an index that
+overflows (`None`, so the builder panics).
+
+- `encode_spec.rs`: `S` (`sval`), `R` (`rval`) and `S_max = tcount (p - 1)`
+  as integers of a Boolean `w`, through one sum family with a coefficient
+  map. `lemma_s_cong_r`: `S = R (mod p)`. `lemma_tsum_bound`:
+  `0 <= S <= S_max`. `theorem_rel_value`: with `w_0 = 1`, the value of
+  the emitted mod-q constraint is `E = S - k p (mod q)`.
+- `encode.rs`, `encode_cons.rs`: the streams `[g 2^(e+s)]` (double `v`
+  modulo `p`, keep `v mod q` or `2^s v mod M` next to it). `rel_cons`
+  emits exactly the entries `rel_prods`, `rel_c` of the spec.
+  `rel_check` gives `E_abs < (Lambda + 1) q`, `S_max < 2^K p` and
+  `em = tcount + K`.
+- `encode_grp.rs`, `encode_thm.rs`: `group_cons` emits exactly
+  `group_prods`, `group_c`. Contributions with the same left limb merge
+  into one product (`merge`; the builder gives the slots, the encoder
+  checks that the limbs agree). `lemma_merge`: the merge keeps the value.
+  `theorem_group_value`: the value is `G - j M (mod q)`.
+  `lemma_gval_mod`: `G = sum_i 2^(s_i) E_i (mod M)`. `lemma_gval_bound`:
+  (B1) `0 <= G <= em (M - 1)`.
+- `theorem_group_sound` (Lemma 1 for the emitted constraints): if the
+  mod-q constraint of each relation of a group and the group constraint
+  vanish at a Boolean `w` with `w_0 = 1`, and the checks of
+  `group_params` and `rel_check` hold, then `R_i = 0 (mod p)` for every
+  relation. `theorem_rel_sound`: the same for `Lambda = 0`.
+- The test `verified_encoder_matches_bigint` compares the output with the
+  old `num-bigint` encoder. The nonzero count of the test circuit is
+  unchanged (443,887,634).
+
+Trusted glue: the conversion `Rel -> VRel` and `VConstraint ->
+Constraint`, the slot table, and `em` and `Lambda` passed to
+`group_params` (the values that `rel_check` returns and checks).
+`rel_carry`, `group_carry` and `assign` (witness generation) stay
+`num-bigint` code. They affect completeness only: a wrong carry fails
+`is_witness`.
+
+### 9.2 Tower tables, constants and gadgets (W7)
+
+The gadgets of this crate call verified exec code for every relation.
+`gadgets.rs` here only computes the native values of the new variables
+(completeness) and allocates them.
+
+- `lin.rs`: `Lin` is `VLin` (terms `(VAt, Fq)` and a constant; `Atom`
+  is `VAt`). The value `lv` at an assignment `a` is the integer
+  `sum g a(X) + c`. `add`, `sub`, `neg`, `scale`, `constant`, `atom`,
+  `ext_add`, `ext_sub`, `ext_neg`, `ext_scale`, `fp2_mul_const` and
+  `fp2_conj` keep the value modulo `p`. `apply_map` (a matrix of `Fq`)
+  gives `mapk`: coordinate `k` is `sum_i M[i][k] x_i`.
+- `qexpr.rs`: `QExpr` is `VQExpr` (sorted lists, as the old `BTreeMap`).
+  `add_prod` adds `g x y`, `add_lin` adds `g x`, `add_alg` adds
+  `g sum m x_i y_j` over one table row, `sub_c` subtracts a constant.
+  `normal` is the normal form of `Builder::enforce`: it merges
+  `X_a X_b` into `X_b X_a`, drops zero coefficients and groups the
+  products by left atom. Its value (`nfv`) is the value of the input
+  (`qv`) modulo `p`. The proofs do not use the sort order; the order only
+  fixes the shape.
+- `tower.rs`: `fp2_table`, `fp6_table` (`lemma_fp2_table`,
+  `lemma_fp6_table`); `emit.rs` adds `fp1_table`.
+- `gconst.rs`, the constants from verified `Fq` and `Fq2` arithmetic:
+  `fq2_pow` gives `pw2(a, e)` (`lemma_pw2_add`); `psi_consts` gives
+  `xi^((p-1)/3)` and `xi^((p-1)/2)`; `twist_b` gives `b' = 3 / xi`
+  (`lemma_twb`: `b' xi = 3`); `frob_class_map(k)` gives the matrix of
+  `fck(k)`, the `k`-th power of `tau -> (conj(t_j) c_j)_j` with
+  `c = (1 / kappa, kappa, kappa^3)`, `kappa = xi^((p-1)/6)`
+  (`lemma_frob_map`); `vmul_map` gives `x -> x v` (`lemma_vmul_map`).
+- `emit.rs`: one function per gadget. It returns the relations, and its
+  ensures give, at every assignment, relation `i` congruent to relation
+  `i` of the spec set of `gadgets.rs`, and `hold` (all relations vanish
+  modulo `p`) equal to the statement of the gadget:
+
+| Function (spec) | Statement (lemma of `gadgets.rs`) |
+| --- | --- |
+| `mul1_rel`, `mul2_rels` (`mul2_at`), `mul6_rels` | `x y = z` (`lemma_t2`, `lemma_t6`) |
+| `eq_rels` | `x = y` |
+| `g1_on_curve` (`g1_at`) | `lemma_g1_on_curve` |
+| `g2_on_curve` (`g2c_at`) | `lemma_g2_on_curve` with `b = b'` |
+| `g2_double` (`g2d_at`) | `lemma_g2_double` |
+| `g2_chord` (`g2ch_at`) | `lemma_g2_chord`, also `x_T != x_Q` |
+| `finish_point` (`fin_at`) | `lemma_finish_point` |
+| `line_coeffs_mu`, `line_coeffs_nu` (`lcs_at`, `lcn_at`) | `lemma_line_coeffs` |
+| `fp_div` (`fpd_at`) | `lemma_fp_div` |
+| `cls_enforce_mul` (`cem_at`) | `lemma_cls_enforce_mul` |
+| `cls_sq` (`csq_at`) | `lemma_cls_sq_rel` |
+| `cls_line_pair` (`clp_at`) | `lemma_cls_line_pair` with `ba v` from `vmul_map` |
+| `psi` (`psi_at`) | `lemma_psi_coord` with `psi_cx`, `psi_cy` |
+| `beta_a` (`ba_at`), `beta_c` (`bc_at`) | `lemma_beta_a`, `lemma_beta_c` |
+| `bits_exclusive` | `lemma_bits_exclusive` (a raw `VConstraint`) |
+
+The emitters check their inputs at run time (coefficients below `p`,
+lengths) and return `None` on a bad input. `normal_checked` does the same
+for `Builder::enforce`. The encoding is unchanged: the test circuit has
+the same shape and 443,887,634 nonzeros.
+
+Trusted-boundary tests: `verified_tables_match_arkworks` and
+`verified_consts_match_arkworks` compare the tables, `psi_consts`,
+`twist_b`, the Frobenius class maps and `vmul_map` with arkworks.
+
+Retired tests (`tests/gadgets.rs`) and the proof that replaces each:
+
+- `g1_on_curve_gadget`, the point off the curve: `g1_at`.
+- `g2_chord_rejects_equal_x`: `g2ch_at` (`hold` gives `x_T != x_Q`).
+- `exclusive_bits`: the ensures of `emit::bits_exclusive`.
+- The forged values in `fp_mul`, `fp2_mul_and_square`,
+  `g2_double_add_psi`, `class_mul_sq_and_line_pair` and
+  `line_pair_class_matches_native_lines`: `mul1_rel`, `mul2_at`,
+  `fin_at`, `cem_at`, `csq_at`, `lcs_at`, with `theorem_rel_sound` and
+  `theorem_group_sound`.
+- `fp12_mul_square_frobenius`, `fp12_sparse_line_products` and
+  `miller_step_line_coeffs`: the code is removed (`fp12()`, `frobenius`,
+  `fp12_mul_const`, `line_at_a`, `line_at_c`, `line_coeffs`). The encoder
+  did not use it.
+
+The other tests check native values against arkworks and completeness.
+They stay.
+
+Earlier retired tests: `bounds_hold_for_all_relations` (`rel_check` and
+`group_params` check every relation and group at build time) and
+`grouped_mod_m_rejects_q_shift_cheat` (`theorem_group_sound`).
+
+### 9.3 What stays paper-only
+
+These parts stay paper arguments or trusted glue (tests check some of
+them):
+
+- The boundary conversions. A normal form becomes a `Rel` and a `VRel`:
+  atoms become bit ranges (`vatom`), and coefficients become canonical
+  limbs (`into_bigint`). Coefficients move between arkworks and vcore
+  `Fq` by a copy of the Montgomery limbs (`vq`, `aq`). `VConstraint`
+  becomes `Constraint`. The requires of the `Lin` helpers that this crate
+  calls (coefficients below `p`) hold because every `Lin` comes from a
+  vcore constructor; the emitters check them again.
+- The wiring in `encoder.rs` and `gadgets.rs`: which variables enter
+  which gadget, the order of the gadgets, and the native witness values.
+- `v` is not a square in `F_p6`; `p` and `r` are prime.
+- `psi` is an endomorphism of `E'` with `psi^2 - t psi + p = 0`, and
+  `#E'(F_p2) = r (2p - r)`.
+- `fck(k)` is the Frobenius class map `tau -> Frob_k(tau) / kappa_k`.
+- The Miller loop with these lines and `FE` give the pairing, and the
+  residue argument of 3.5 past its integer facts.

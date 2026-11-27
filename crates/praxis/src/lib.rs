@@ -18,6 +18,7 @@ pub mod ring;
 pub mod scheme;
 pub mod search;
 pub mod stream;
+pub mod vbridge;
 pub mod weights;
 
 pub use error::{Error, Result};

@@ -6,6 +6,11 @@
 //! Giant steps `Lambda' - j (2 b_bar - 1) Psi` for `j = 0, +-1, +-2, ...`
 //! cover the integers outward from 0. A fingerprint match is checked in
 //! full. Rounds of giant steps run in parallel.
+//!
+//! `praxis_vcore::search` verifies the same algorithm (sequential, generic
+//! over the group). The `Clear` backend calls it through
+//! `Backend::search_override`. The name walk by the trace recurrence and the
+//! parallel rounds stay an unverified speed path for BN254, checked by tests.
 
 use crate::backend::{fr_from_i128, Backend};
 use ark_std::rand::SeedableRng;
@@ -45,9 +50,14 @@ pub fn baby_steps_for(expected_abs_t: f64, bound: u128) -> u64 {
     b.clamp(1, (bound as u64).saturating_add(1).max(1)).min(1 << 31)
 }
 
-/// Find `t` with `|t| <= bound` and `t Psi = Lambda'`.
+/// Find `t` with `|t| <= bound` and `t Psi = Lambda'`. A backend with a
+/// verified search (`Clear`) uses it; BN254 uses the fast path below.
 pub fn search<B: Backend>(lambda: &B::Gt, psi: &B::Gt, bound: u128, b_bar: u64) -> (Option<i128>, SearchStats) {
     let mut st = SearchStats::default();
+    if let Some(t) = B::search_override(lambda, psi, bound, b_bar) {
+        st.baby_steps = b_bar.max(1);
+        return (t, st);
+    }
     let zero = B::gt_zero();
     if *psi == zero {
         return (if *lambda == zero { Some(0) } else { None }, st);
@@ -166,13 +176,13 @@ pub fn search<B: Backend>(lambda: &B::Gt, psi: &B::Gt, bound: u128, b_bar: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{Bn254Backend, Clear};
+    use crate::backend::Bn254Backend;
     use ark_bn254::Fr;
     use ark_ff::UniformRand;
     use ark_std::test_rng;
 
     fn check<B: Backend>(psi: B::Gt) {
-        for t in [0i128, 1, -1, 5, -77, 1000, -999, 4096, -12345, 20000] {
+        for t in [0i128, 1, -1, 5, -77, 1000, -999, 4096, -12345, 20000, -20000] {
             let lam = B::gt_mul(&psi, fr_from_i128(t));
             for b_bar in [1u64, 3, 16, 100] {
                 let (r, _) = search::<B>(&lam, &psi, 20000, b_bar);
@@ -186,10 +196,6 @@ mod tests {
         assert_eq!(search::<B>(&psi, &B::gt_zero(), 10, 3).0, None);
     }
 
-    #[test]
-    fn clear_search() {
-        check::<Clear>(Fr::rand(&mut test_rng()));
-    }
 
     #[test]
     fn bn254_search() {

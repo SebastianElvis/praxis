@@ -13,10 +13,9 @@
 use crate::backend::Backend;
 use crate::error::{Error, Result};
 use crate::scheme::{Ciphertext, Ct2};
+use praxis_vcore::framing;
 use rayon::prelude::*;
 use std::io::{Read, Write};
-
-pub(crate) const MAGIC: &[u8; 8] = b"PRAXISv1";
 
 /// Where `Enc` puts the parts of a ciphertext.
 pub trait Sink<B: Backend> {
@@ -180,7 +179,9 @@ pub struct WriterSink<W: Write> {
 
 impl<W: Write> WriterSink<W> {
     pub fn new(mut w: W) -> Result<Self> {
-        w.write_all(MAGIC).map_err(io_err)?;
+        let mut m = Vec::with_capacity(8);
+        framing::write_header(&mut m);
+        w.write_all(&m).map_err(io_err)?;
         Ok(Self { w, buf: Vec::new() })
     }
     pub fn into_inner(mut self) -> Result<W> {
@@ -188,7 +189,9 @@ impl<W: Write> WriterSink<W> {
         Ok(self.w)
     }
     fn len(&mut self, n: usize) -> Result<()> {
-        self.w.write_all(&(n as u64).to_le_bytes()).map_err(io_err)
+        let mut b = Vec::with_capacity(8);
+        framing::put_len(&mut b, n as u64);
+        self.w.write_all(&b).map_err(io_err)
     }
 }
 
@@ -244,7 +247,7 @@ impl<R: Read> ReaderSource<R> {
     pub fn new(mut r: R) -> Result<Self> {
         let mut m = [0u8; 8];
         r.read_exact(&mut m).map_err(io_err)?;
-        if &m != MAGIC {
+        if !framing::is_magic(&m) {
             return Err(Error::Malformed("bad magic".into()));
         }
         Ok(Self { r, buf: Vec::new(), subgroup_checks: true })
@@ -259,10 +262,12 @@ impl<R: Read> ReaderSource<R> {
         self.subgroup_checks = false;
         self
     }
-    fn len(&mut self) -> Result<usize> {
+    /// Read a length. It must equal `expected` if set and be at most `max`.
+    fn len(&mut self, expected: Option<usize>, max: u64, what: &str) -> Result<usize> {
         let mut b = [0u8; 8];
         self.r.read_exact(&mut b).map_err(io_err)?;
-        usize::try_from(u64::from_le_bytes(b)).map_err(|_| Error::Malformed("length".into()))
+        let n = framing::read_u64(&b, 0).ok_or_else(|| Error::Malformed("length".into()))?;
+        framing::check_len(n, expected.map(|e| e as u64), max).map_err(|_| Error::Malformed(what.into()))
     }
     fn vec<T: Send>(
         &mut self,
@@ -272,9 +277,7 @@ impl<R: Read> ReaderSource<R> {
         read: fn(&[u8]) -> Option<T>,
         f: &mut dyn FnMut(usize, &[T]),
     ) -> Result<()> {
-        if self.len()? != len {
-            return Err(Error::Malformed("vector length".into()));
-        }
+        self.len(Some(len), u64::MAX, "vector length")?;
         let chunk = chunk.max(1);
         let mut off = 0;
         while off < len {
@@ -304,10 +307,7 @@ impl<R: Read> ReaderSource<R> {
 
 impl<B: Backend, R: Read> Source<B> for ReaderSource<R> {
     fn seed(&mut self) -> Result<Vec<u8>> {
-        let n = self.len()?;
-        if n > 1024 {
-            return Err(Error::Malformed("seed length".into()));
-        }
+        let n = self.len(None, 1024, "seed length")?;
         let mut s = vec![0u8; n];
         self.r.read_exact(&mut s).map_err(io_err)?;
         Ok(s)
@@ -325,10 +325,7 @@ impl<B: Backend, R: Read> Source<B> for ReaderSource<R> {
         B::gt_read(&b).ok_or_else(|| Error::Malformed("bad G_T element".into()))
     }
     fn masked(&mut self) -> Result<Vec<u8>> {
-        let n = self.len()?;
-        if n > (1 << 30) {
-            return Err(Error::Malformed("message length".into()));
-        }
+        let n = self.len(None, 1 << 30, "message length")?;
         let mut m = vec![0u8; n];
         self.r.read_exact(&mut m).map_err(io_err)?;
         Ok(m)
@@ -337,7 +334,7 @@ impl<B: Backend, R: Read> Source<B> for ReaderSource<R> {
 
 #[cfg(test)]
 mod tests {
-    use crate::backend::{Bn254Backend, Clear};
+    use crate::backend::Bn254Backend;
     use crate::io::to_bytes;
     use crate::scheme::{decrypt_from_reader, encrypt, encrypt_to_writer, setup};
     use crate::{Backend, Error, Preset};
@@ -370,11 +367,6 @@ mod tests {
         let mut longer = streamed.clone();
         longer.push(0);
         assert!(matches!(decrypt_from_reader::<B, _, _>(&pp, &longer[..], &w), Err(Error::Malformed(_))));
-    }
-
-    #[test]
-    fn stream_clear() {
-        check::<Clear>();
     }
 
     #[test]

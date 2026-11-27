@@ -80,7 +80,7 @@ fn build(b: &mut Builder, fx: &Fixed, inp: &Inputs) -> Layout {
     g1_on_curve(b, &xc, &yc);
     g2_on_curve(b, &bv);
     // Line scalings: a = x_A / y_A, a_C = x_C / y_C, c' = 1 / y_C.
-    let one = Lin::constant(Fq::one());
+    let one = Lin::constant(crate::builder::vq(Fq::one()));
     let a = fp_div(b, &xa, &ya);
     let ac = fp_div(b, &xc, &yc);
     let cc = fp_div(b, &one, &yc);

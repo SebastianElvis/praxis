@@ -12,6 +12,7 @@ Warning: this code is a research prototype. No one has audited it.
 | `praxis-bqs` | Boolean quadratic systems (Definition 4.1), lazy constraint access, random test systems. |
 | `praxis` | The scheme of Appendix A (Figures 9 and 10): parameters, QAP, forms, weights, Enc, Dec, search, serialization. |
 | `praxis-groth16` | An encoding of the BN254 Groth16 verifier as a Boolean quadratic system (Section 6.1). |
+| `praxis-vcore` | The Verus-verified core: field arithmetic, the scheme algebra, the QAP, the search, the parser, and the correctness proofs. |
 
 ## Modules of `praxis`
 
@@ -45,6 +46,43 @@ let msg = decrypt(&pp, &ct, &witness)?;                  // witness: Vec<bool>, 
 let file = encrypt_to_writer::<Bn254Backend, _, _, _>(&pp, b"msg", &mut rng, BufWriter::new(File::create(path)?))?;
 let (msg, _) = decrypt_from_reader::<Bn254Backend, _, _>(&pp, BufReader::new(File::open(path)?), &witness)?;
 ```
+
+## Formal verification
+
+`crates/praxis-vcore` is verified with [Verus](https://github.com/verus-lang/verus)
+(release 0.2026.11.22, Rust 1.100.0). `praxis` calls its functions for every
+computation outside the group operations. See `crates/praxis-vcore/VERIFICATION.md`
+for the main theorem, its hypotheses, and the trusted base, and
+`crates/praxis-vcore/SPEC_ALIGNMENT.md` for the map to the Lean formalization
+(psivesely/praxis-lean).
+
+```sh
+cd crates/praxis-vcore && cargo verus verify   # 2278 verified, 0 errors
+```
+
+- Main theorem (`e2e::roundtrip`): for every system in shape, every witness `w`,
+  and all valid coins with the search target inside the cap, if `xi_key(w) != 0`,
+  the Rust `Enc` and `Dec` algorithms over the exponent model recover `kappa`.
+- `Enc` produces, element by element, the exponents of Lean's `encrypt` (Figure 9).
+- Lemma 4.7 (for the honest stack), Lemma 5.4, Lemma 5.5, Theorem 5.6, Equation (7),
+  and the admissibility of the bit-reversed evaluation points are proved.
+- The field arithmetic (Montgomery, constant-time masks, `F_p2`), the NTT, the
+  search, the parameter derivation, and the ciphertext parser (no panic, sound,
+  complete) are proved.
+- The Groth16 encoder: Lemma 1 (exactness), the bound checks, the constraint encoding of each
+  relation, the tower tables and constants, and the relations each gadget emits
+  (`crates/praxis-groth16/DESIGN.md` section 9 lists what stays a paper argument).
+- Trusted base: Fermat's little theorem for q and p; arkworks groups, pairings,
+  MSMs, and serialization; SHAKE256; rayon; the glue in `praxis` that copies limbs
+  and calls the verified functions; timing; Verus and Z3.
+- The extraction (security) theorem is proved in Lean only (praxis-lean).
+
+Cost of the verified code at the paper's shape and `lambda100()` (in memory,
+fast scalar multiplication): `Enc` 121 s (112 s before), `Dec` 134 s (102 s before).
+The verified QAP quotients take 36 s of `Dec`; they are single-threaded.
+
+The remaining tests cover only the trusted base (arkworks, timing, the Groth16
+prover) and end-to-end smoke runs.
 
 ## Tests and benchmarks
 
