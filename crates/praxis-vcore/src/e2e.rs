@@ -410,6 +410,7 @@ fn left_rows(alg: &EncAlg, coord: usize, Ghost(dm): Ghost<SpecQap>, Ghost(v): Gh
 /// coins as inputs. It returns the ciphertext and `kappa`, or `None` if the
 /// system is not in shape or `tau` is a point of the QAP (Rust draws `tau` again).
 #[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 pub fn enc_exponents<F: Fn(usize) -> VConstraint>(prm: &Prm, q: &Qap, get: &F, Ghost(sys): Ghost<SpecSystem>,
     mat: &Matrix, Ghost(a): Ghost<FormMat>, c: EncCoins) -> (r: Option<(CtE, Fr)>)
     requires

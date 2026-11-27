@@ -26,7 +26,9 @@ jobs:
           echo "$(ls -d /tmp/verus/verus-*/)" >> "$GITHUB_PATH"
       - name: Verify
         working-directory: crates/praxis-vcore
-        run: cargo verus verify
+        # Z3 counts resources differently across platforms; a larger default
+        # rlimit gives the proofs margin on the Linux runner.
+        run: cargo verus verify -- --rlimit 30
 
   test:
     name: Tests of the trusted base

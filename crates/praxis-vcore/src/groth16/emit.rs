@@ -1167,6 +1167,8 @@ pub open spec fn lcs_at(r: Seq<VQExpr>, lam: Seq<VLin>, xt: Seq<VLin>, yt: Seq<V
     &&& hold(r, a) == eq2(mul2((y, 0), m), sub2(mul2(l, xtv), ytv))
 }
 
+#[verifier::spinoff_prover]
+#[verifier::rlimit(60)]
 proof fn lemma_lcs_at(r: Seq<VQExpr>, lam: Seq<VLin>, xt: Seq<VLin>, yt: Seq<VLin>, ya: VLin, ya2: Seq<VLin>, mu: Seq<VLin>, a: Asg, m1: int)
     requires
         r.len() == 2, lam.len() == 2, xt.len() == 2, yt.len() == 2, ya2.len() == 2, mu.len() == 2, cg(m1, -1),
