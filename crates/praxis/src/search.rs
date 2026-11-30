@@ -62,6 +62,35 @@ pub fn search<B: Backend>(lambda: &B::Gt, psi: &B::Gt, bound: u128, b_bar: u64) 
     if *psi == zero {
         return (if *lambda == zero { Some(0) } else { None }, st);
     }
+    #[cfg(target_os = "macos")]
+    if crate::gpu::for_dec() {
+        if let Some(r) = search_gpu::<B>(lambda, psi, bound, b_bar) {
+            return r;
+        }
+    }
+    search_cpu::<B>(lambda, psi, bound, b_bar)
+}
+
+/// The GPU search for BN254 (`crate::gpu_search`). `None` means: the backend
+/// is not BN254, the GPU failed, or no match checked; use the CPU search.
+#[cfg(target_os = "macos")]
+fn search_gpu<B: Backend>(lambda: &B::Gt, psi: &B::Gt, bound: u128, b_bar: u64) -> Option<(Option<i128>, SearchStats)> {
+    use std::any::Any;
+    type Gt = <crate::backend::Bn254Backend as Backend>::Gt;
+    let (l, p) = ((lambda as &dyn Any).downcast_ref::<Gt>()?, (psi as &dyn Any).downcast_ref::<Gt>()?);
+    match crate::gpu_search::search(l, p, bound, b_bar) {
+        Ok((Some(t), st)) => Some((Some(t), st)),
+        Ok((None, _)) => None,
+        Err(e) => {
+            eprintln!("[praxis] GPU search failed, using the CPU: {e}");
+            None
+        }
+    }
+}
+
+/// The search on the CPU.
+fn search_cpu<B: Backend>(lambda: &B::Gt, psi: &B::Gt, bound: u128, b_bar: u64) -> (Option<i128>, SearchStats) {
+    let mut st = SearchStats::default();
     let b_bar = b_bar.max(1);
     let mut rng = ChaCha20Rng::from_entropy();
     let key = B::fp_key(&mut rng);
@@ -200,5 +229,34 @@ mod tests {
     #[test]
     fn bn254_search() {
         check::<Bn254Backend>(Bn254Backend::gt_gen_mul(Fr::rand(&mut test_rng())));
+    }
+
+    /// The GPU search finds the same t as the CPU search, without fallback.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpu_search_matches_cpu() {
+        if praxis_metal::gpu().is_none() {
+            return;
+        }
+        let psi = Bn254Backend::gt_gen_mul(Fr::rand(&mut test_rng()));
+        let cases: [(u128, u64, &[i128]); 3] = [
+            (20000, 1, &[0, 1, -1, 7, -20000, 20000]),
+            (20000, 100, &[0, 1, -1, 199, -199, 200, 19999, -20000]),
+            (3_000_000_000, 4096, &[0, 1, -1, 123_456_789, -2_999_999_999, 3_000_000_000, -3_000_000_000]),
+        ];
+        for (bound, b_bar, ts) in cases {
+            for &t in ts {
+                let lam = Bn254Backend::gt_mul(&psi, fr_from_i128(t));
+                let (gpu, _) = crate::gpu_search::search(&lam, &psi, bound, b_bar).expect("GPU");
+                assert_eq!(gpu, Some(t), "t {t} bound {bound} b_bar {b_bar}");
+                assert_eq!(search_cpu::<Bn254Backend>(&lam, &psi, bound, b_bar).0, Some(t));
+            }
+            // No solution: |t| = bound + 1.
+            for t in [bound as i128 + 1, -(bound as i128) - 1] {
+                let lam = Bn254Backend::gt_mul(&psi, fr_from_i128(t));
+                assert_eq!(crate::gpu_search::search(&lam, &psi, bound, b_bar).expect("GPU").0, None);
+                assert_eq!(search::<Bn254Backend>(&lam, &psi, bound, b_bar).0, None);
+            }
+        }
     }
 }

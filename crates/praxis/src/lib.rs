@@ -10,6 +10,13 @@ pub mod ctfield;
 pub mod domain;
 pub mod error;
 pub mod ext;
+pub mod gpu;
+#[cfg(target_os = "macos")]
+pub mod gpu_qap;
+#[cfg(target_os = "macos")]
+pub mod gpu_search;
+#[cfg(target_os = "macos")]
+pub mod gpu_curve;
 pub mod io;
 pub mod kdf;
 pub mod params;

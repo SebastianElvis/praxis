@@ -21,5 +21,8 @@ rand_chacha.workspace = true
 sha3.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+praxis-metal = { path = "../praxis-metal" }
+
 [dev-dependencies]
 proptest.workspace = true

@@ -41,6 +41,14 @@ pub trait Backend: Sync + Send + 'static {
     /// `sum_{i : bits[i]} b[i]`.
     fn g1_select_sum(b: &[Self::G1], bits: &[bool]) -> Self::G1;
     fn g2_select_sum(b: &[Self::G2], bits: &[bool]) -> Self::G2;
+    /// `g1_select_sum` of each row of `len` points in `rows`.
+    fn g1_select_sums(rows: &[Self::G1], len: usize, bits: &[bool]) -> Vec<Self::G1> {
+        rows.par_chunks(len).map(|r| Self::g1_select_sum(r, bits)).collect()
+    }
+    /// `g2_select_sum` of each row of `len` points in `rows`.
+    fn g2_select_sums(rows: &[Self::G2], len: usize, bits: &[bool]) -> Vec<Self::G2> {
+        rows.par_chunks(len).map(|r| Self::g2_select_sum(r, bits)).collect()
+    }
     fn g1_mul(p: Self::G1, s: Fr) -> Self::G1;
     fn g2_mul(p: Self::G2, s: Fr) -> Self::G2;
 
@@ -230,7 +238,14 @@ fn table<C>(cell: &'static std::sync::OnceLock<BatchMulPreprocessing<C>>) -> &'s
 where
     C: CurveGroup + PrimeGroup + ark_ec::ScalarMul<ScalarField = Fr, MulBase = C::Affine>,
 {
-    cell.get_or_init(|| BatchMulPreprocessing::new(C::generator(), 1 << 22))
+    table_for(cell, 1 << 22)
+}
+
+fn table_for<C>(cell: &'static std::sync::OnceLock<BatchMulPreprocessing<C>>, n: usize) -> &'static BatchMulPreprocessing<C>
+where
+    C: CurveGroup + PrimeGroup + ark_ec::ScalarMul<ScalarField = Fr, MulBase = C::Affine>,
+{
+    cell.get_or_init(|| BatchMulPreprocessing::new(C::generator(), n))
 }
 
 fn gen_muls<C>(s: &[Fr], pre: &BatchMulPreprocessing<C>) -> Vec<C::Affine>
@@ -243,6 +258,30 @@ where
 
 static G1_TABLE: std::sync::OnceLock<BatchMulPreprocessing<G1Projective>> = std::sync::OnceLock::new();
 static G2_TABLE: std::sync::OnceLock<BatchMulPreprocessing<G2Projective>> = std::sync::OnceLock::new();
+// Small tables for the CPU check of GPU batches (fast mode).
+#[cfg(target_os = "macos")]
+static G1_CHECK: std::sync::OnceLock<BatchMulPreprocessing<G1Projective>> = std::sync::OnceLock::new();
+#[cfg(target_os = "macos")]
+static G2_CHECK: std::sync::OnceLock<BatchMulPreprocessing<G2Projective>> = std::sync::OnceLock::new();
+
+/// The CPU fixed-base path for checks: constant time if the mode is on.
+#[cfg(target_os = "macos")]
+fn g1_check(s: &[Fr]) -> Vec<G1Affine> {
+    if crate::ct::constant_time_enabled() {
+        crate::ct::g1_gen_muls_ct(s)
+    } else {
+        table_for(&G1_CHECK, 1 << 10).batch_mul(s)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn g2_check(s: &[Fr]) -> Vec<G2Affine> {
+    if crate::ct::constant_time_enabled() {
+        crate::ct::g2_gen_muls_ct(s)
+    } else {
+        table_for(&G2_CHECK, 1 << 10).batch_mul(s)
+    }
+}
 
 impl Backend for Bn254Backend {
     type G1 = G1Affine;
@@ -255,12 +294,20 @@ impl Backend for Bn254Backend {
     const GT_BYTES: usize = 384;
 
     fn g1_gen_muls(s: &[Fr]) -> Vec<G1Affine> {
+        #[cfg(target_os = "macos")]
+        if let Some(v) = crate::gpu_curve::gen_muls(s, &g1_check) {
+            return v;
+        }
         if crate::ct::constant_time_enabled() {
             return crate::ct::g1_gen_muls_ct(s);
         }
         gen_muls(s, table(&G1_TABLE))
     }
     fn g2_gen_muls(s: &[Fr]) -> Vec<G2Affine> {
+        #[cfg(target_os = "macos")]
+        if let Some(v) = crate::gpu_curve::gen_muls(s, &g2_check) {
+            return v;
+        }
         if crate::ct::constant_time_enabled() {
             return crate::ct::g2_gen_muls_ct(s);
         }
@@ -270,15 +317,45 @@ impl Backend for Bn254Backend {
         Gt254::generator() * s
     }
     fn g1_msm(b: &[G1Affine], s: &[Fr]) -> G1Affine {
+        #[cfg(target_os = "macos")]
+        if let Some(p) = crate::gpu_curve::msm(b, s) {
+            return p.into_affine();
+        }
         G1Projective::msm(b, s).expect("lengths").into_affine()
     }
     fn g2_msm(b: &[G2Affine], s: &[Fr]) -> G2Affine {
+        #[cfg(target_os = "macos")]
+        if let Some(p) = crate::gpu_curve::msm(b, s) {
+            return p.into_affine();
+        }
         G2Projective::msm(b, s).expect("lengths").into_affine()
     }
+    fn g1_select_sums(rows: &[G1Affine], len: usize, bits: &[bool]) -> Vec<G1Affine> {
+        #[cfg(target_os = "macos")]
+        if let Some(v) = crate::gpu_curve::select_sums(rows, len, bits) {
+            return v;
+        }
+        rows.par_chunks(len).map(|r| select_sum::<G1Projective>(r, bits)).collect()
+    }
+    fn g2_select_sums(rows: &[G2Affine], len: usize, bits: &[bool]) -> Vec<G2Affine> {
+        #[cfg(target_os = "macos")]
+        if let Some(v) = crate::gpu_curve::select_sums(rows, len, bits) {
+            return v;
+        }
+        rows.par_chunks(len).map(|r| select_sum::<G2Projective>(r, bits)).collect()
+    }
     fn g1_select_sum(b: &[G1Affine], bits: &[bool]) -> G1Affine {
+        #[cfg(target_os = "macos")]
+        if let Some(p) = crate::gpu_curve::select_sum(b, bits) {
+            return p;
+        }
         select_sum::<G1Projective>(b, bits)
     }
     fn g2_select_sum(b: &[G2Affine], bits: &[bool]) -> G2Affine {
+        #[cfg(target_os = "macos")]
+        if let Some(p) = crate::gpu_curve::select_sum(b, bits) {
+            return p;
+        }
         select_sum::<G2Projective>(b, bits)
     }
     fn g1_mul(p: G1Affine, s: Fr) -> G1Affine {

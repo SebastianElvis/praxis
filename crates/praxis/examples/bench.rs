@@ -1,7 +1,7 @@
 //! End-to-end benchmark on a random satisfiable system.
 //!
 //! Usage:
-//!   cargo run --release --example bench -- [toy|lambda100] N n_c F_max [--ct] [--clear] [--stream [--no-subgroup-checks]] [--terms K]
+//!   cargo run --release --example bench -- [toy|lambda100] N n_c F_max [--ct] [--clear] [--stream [--no-subgroup-checks]] [--gpu off|dec|all] [--terms K]
 //!
 //! Example (the shape of the paper's Groth16 system):
 //!   PRAXIS_TRACE=1 cargo run --release --example bench -- lambda100 391693 1694 2047
@@ -77,7 +77,7 @@ fn run<B: Backend>(preset: Preset, shape: Shape, terms: usize) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
-    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let pos: Vec<&String> = args.iter().enumerate().filter(|(i, a)| !a.starts_with("--") && (*i == 0 || args[*i - 1] != "--gpu" && args[*i - 1] != "--terms")).map(|(_, a)| a).collect();
     let preset = match pos.first().map(|s| s.as_str()) {
         Some("lambda100") => Preset::lambda100(),
         _ => Preset::toy(),
@@ -86,6 +86,16 @@ fn main() {
     let shape = Shape { n_vars: num(1, 1000), n_constraints: num(2, 10), max_products: num(3, 15) };
     let terms = args.iter().position(|a| a == "--terms").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(2);
     praxis::ct::set_constant_time(flag("--ct"));
+    // --gpu off|dec|all (default: PRAXIS_GPU, else all when a Metal device exists).
+    if let Some(m) = args.iter().position(|a| a == "--gpu").and_then(|i| args.get(i + 1)) {
+        use praxis::gpu::{set_mode, GpuMode};
+        set_mode(match m.as_str() {
+            "off" => GpuMode::Off,
+            "dec" => GpuMode::DecOnly,
+            _ => GpuMode::All,
+        });
+    }
+    eprintln!("gpu mode: {:?}", praxis::gpu::mode());
     if flag("--stream") {
         run_stream::<Bn254Backend>(preset, shape, terms);
     } else if flag("--clear") {

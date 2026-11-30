@@ -124,7 +124,21 @@ impl Qap {
     }
 
     /// The quotients `h_key`, `h_oth` and the remainder `R_w` of a witness.
+    /// In GPU mode the GPU computes them and the verified
+    /// `qcheck::check_quotients` tests them at a random point (see
+    /// `gpu_qap`). On a failed check, the verified CPU path runs.
     pub fn witness_polys<S: System + ?Sized>(&self, sys: &S, w: &[bool]) -> Result<WitnessPolys> {
+        #[cfg(target_os = "macos")]
+        if crate::gpu::for_dec() {
+            if let Some(wp) = crate::gpu_qap::witness_polys(self, sys, w) {
+                return Ok(wp);
+            }
+        }
+        self.witness_polys_cpu(sys, w)
+    }
+
+    /// The verified CPU path of `witness_polys`.
+    pub fn witness_polys_cpu<S: System + ?Sized>(&self, sys: &S, w: &[bool]) -> Result<WitnessPolys> {
         let get = |t: usize| constraint_to_v(&sys.constraint(t));
         match self.v.witness_polys(&get, Ghost::assume_new(), w) {
             None => Err(Error::NotWitness),
