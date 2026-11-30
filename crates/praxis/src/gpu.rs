@@ -67,12 +67,22 @@ pub fn mode() -> GpuMode {
     }
 }
 
+static SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The GPU runs the `Enc` paths.
 pub fn for_enc() -> bool {
-    mode() == GpuMode::All
+    !SUSPENDED.load(Ordering::SeqCst) && mode() == GpuMode::All
 }
 
 /// The GPU runs the `Dec` paths.
 pub fn for_dec() -> bool {
-    mode() != GpuMode::Off
+    !SUSPENDED.load(Ordering::SeqCst) && mode() != GpuMode::Off
+}
+
+/// Run `f` with the GPU turned off (for a CPU retry), then restore it.
+pub fn without_gpu<T>(f: impl FnOnce() -> T) -> T {
+    let old = SUSPENDED.swap(true, Ordering::SeqCst);
+    let r = f();
+    SUSPENDED.store(old, Ordering::SeqCst);
+    r
 }

@@ -41,6 +41,14 @@ pub trait Backend: Sync + Send + 'static {
     /// `sum_{i : bits[i]} b[i]`.
     fn g1_select_sum(b: &[Self::G1], bits: &[bool]) -> Self::G1;
     fn g2_select_sum(b: &[Self::G2], bits: &[bool]) -> Self::G2;
+    /// `g1_select_sum` of each row of `len` points in `rows`.
+    fn g1_select_sums(rows: &[Self::G1], len: usize, bits: &[bool]) -> Vec<Self::G1> {
+        rows.par_chunks(len).map(|r| Self::g1_select_sum(r, bits)).collect()
+    }
+    /// `g2_select_sum` of each row of `len` points in `rows`.
+    fn g2_select_sums(rows: &[Self::G2], len: usize, bits: &[bool]) -> Vec<Self::G2> {
+        rows.par_chunks(len).map(|r| Self::g2_select_sum(r, bits)).collect()
+    }
     fn g1_mul(p: Self::G1, s: Fr) -> Self::G1;
     fn g2_mul(p: Self::G2, s: Fr) -> Self::G2;
 
@@ -321,6 +329,20 @@ impl Backend for Bn254Backend {
             return p.into_affine();
         }
         G2Projective::msm(b, s).expect("lengths").into_affine()
+    }
+    fn g1_select_sums(rows: &[G1Affine], len: usize, bits: &[bool]) -> Vec<G1Affine> {
+        #[cfg(target_os = "macos")]
+        if let Some(v) = crate::gpu_curve::select_sums(rows, len, bits) {
+            return v;
+        }
+        rows.par_chunks(len).map(|r| select_sum::<G1Projective>(r, bits)).collect()
+    }
+    fn g2_select_sums(rows: &[G2Affine], len: usize, bits: &[bool]) -> Vec<G2Affine> {
+        #[cfg(target_os = "macos")]
+        if let Some(v) = crate::gpu_curve::select_sums(rows, len, bits) {
+            return v;
+        }
+        rows.par_chunks(len).map(|r| select_sum::<G2Projective>(r, bits)).collect()
     }
     fn g1_select_sum(b: &[G1Affine], bits: &[bool]) -> G1Affine {
         #[cfg(target_os = "macos")]

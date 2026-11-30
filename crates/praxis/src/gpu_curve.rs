@@ -66,6 +66,24 @@ pub fn select_sum<P: GpuCurve>(b: &[Affine<P>], bits: &[bool]) -> Option<Affine<
     Some(curve::select_sums::<P>(&b[..m], m, &bits[..m])?[0].into_affine())
 }
 
+/// `select_sum` of each row of `len` points, many rows in one GPU call.
+/// Used only for at least two rows (one row is faster on the CPU).
+pub fn select_sums<P: GpuCurve>(rows: &[Affine<P>], len: usize, bits: &[bool]) -> Option<Vec<Affine<P>>> {
+    if !crate::gpu::for_dec() || len == 0 || rows.len() < 2 * len || rows.len() % len != 0 || bits.len() < len {
+        return None;
+    }
+    let v = curve::select_sums::<P>(rows, len, &bits[..len])?;
+    let out = Projective::<P>::normalize_batch(&v);
+    // Check one random row on the CPU. On a mismatch the caller sums on the CPU.
+    let r = (rand::random::<u64>() as usize) % (rows.len() / len);
+    let want: Projective<P> = rows[r * len..(r + 1) * len].iter().zip(&bits[..len]).filter(|(_, b)| **b).map(|(p, _)| *p).sum();
+    if want.into_affine() != out[r] {
+        eprintln!("[praxis] GPU select-sum check failed; using the CPU");
+        return None;
+    }
+    Some(out)
+}
+
 /// `sum_i s_i b_i` on the GPU.
 pub fn msm<P: GpuCurve>(b: &[Affine<P>], s: &[Fr]) -> Option<Projective<P>> {
     if !crate::gpu::for_dec() || b.len() < MSM_MIN || b.len() != s.len() {

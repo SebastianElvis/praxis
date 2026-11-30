@@ -466,7 +466,15 @@ pub fn decrypt_with_info<B: Backend, S: System + ?Sized>(
     w: &[bool],
 ) -> Result<(Vec<u8>, DecInfo)> {
     check_shape(&pp.params, ct)?;
-    decrypt_from(pp, &mut MemSource::new(ct), w)
+    let r = decrypt_from(pp, &mut MemSource::new(ct), w);
+    // GPU sums and MSMs have no cheap check. A wrong GPU result makes the
+    // search fail (except with probability about 2 cap / q), so a failed
+    // decryption with the GPU runs once more on the CPU.
+    if matches!(r, Err(Error::DecryptFailed)) && crate::gpu::for_dec() {
+        eprintln!("[praxis] decryption failed with the GPU; retrying on the CPU");
+        return crate::gpu::without_gpu(|| decrypt_from(pp, &mut MemSource::new(ct), w));
+    }
+    r
 }
 
 /// `Dec` that reads the ciphertext from `r` once, in order. It holds one
@@ -490,18 +498,27 @@ pub fn decrypt_from_source<B: Backend, S: System + ?Sized, Rd: std::io::Read>(
     Ok(out)
 }
 
+/// Rows of `n1` points to read at once: about 2^24 points, at most `total`
+/// rows. A streamed `Dec` holds one chunk in memory.
+fn rows_per_chunk(n1: usize, total: usize) -> usize {
+    ((1usize << 24) / n1.max(1)).clamp(1, total.max(1))
+}
+
 /// Read the parts of one `ct_2` into the sums that `Comb` needs.
 fn read_ct2<B: Backend>(p: &Params, src: &mut dyn Source<B>, w: &[bool]) -> Result<Ct2Sums<B>> {
     let n1 = p.n_vars() + 1;
     let legs = p.n_legs();
     let mut h_w = vec![(B::g2_select_sum(&[], &[]), B::g2_select_sum(&[], &[])); legs];
     for coord in 0..2 {
-        src.g2_vec(legs * n1, n1, &mut |off, row| {
-            let s = B::g2_select_sum(row, w);
-            if coord == 0 {
-                h_w[off / n1].0 = s;
-            } else {
-                h_w[off / n1].1 = s;
+        // Several rows per chunk, so the GPU sums them in one call.
+        let rows = rows_per_chunk(n1, legs);
+        src.g2_vec(legs * n1, rows * n1, &mut |off, chunk| {
+            for (r, s) in B::g2_select_sums(chunk, n1, w).into_iter().enumerate() {
+                if coord == 0 {
+                    h_w[off / n1 + r].0 = s;
+                } else {
+                    h_w[off / n1 + r].1 = s;
+                }
             }
         })?;
     }
@@ -560,12 +577,14 @@ pub fn decrypt_from<B: Backend, S: System + ?Sized>(
     let zero1 = B::g1_select_sum(&[], &[]);
     let mut f_k1 = vec![(zero1, zero1); p.k1];
     for coord in 0..2 {
-        src.g1_vec(p.k1 * n1, n1, &mut |off, row| {
-            let s = B::g1_select_sum(row, w);
-            if coord == 0 {
-                f_k1[off / n1].0 = s;
-            } else {
-                f_k1[off / n1].1 = s;
+        let rows = rows_per_chunk(n1, p.k1);
+        src.g1_vec(p.k1 * n1, rows * n1, &mut |off, chunk| {
+            for (r, s) in B::g1_select_sums(chunk, n1, w).into_iter().enumerate() {
+                if coord == 0 {
+                    f_k1[off / n1 + r].0 = s;
+                } else {
+                    f_k1[off / n1 + r].1 = s;
+                }
             }
         })?;
     }
