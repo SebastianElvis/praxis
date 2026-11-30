@@ -10,6 +10,7 @@ pub mod ctfield;
 pub mod domain;
 pub mod error;
 pub mod ext;
+pub mod gpu;
 pub mod io;
 pub mod kdf;
 pub mod params;

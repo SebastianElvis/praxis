@@ -1,0 +1,19 @@
+[package]
+name = "praxis-metal"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Metal GPU kernels for Praxis on Apple Silicon (BN254 field, curve, NTT, search)"
+
+[dependencies]
+ark-ff.workspace = true
+ark-ec.workspace = true
+ark-bn254.workspace = true
+rayon.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal.workspace = true
+
+[dev-dependencies]
+ark-std.workspace = true
+rand.workspace = true
