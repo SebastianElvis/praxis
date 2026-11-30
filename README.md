@@ -12,6 +12,7 @@ Warning: this code is a research prototype. No one has audited it.
 | `praxis-bqs` | Boolean quadratic systems (Definition 4.1), lazy constraint access, random test systems. |
 | `praxis` | The scheme of Appendix A (Figures 9 and 10): parameters, QAP, forms, weights, Enc, Dec, search, serialization. |
 | `praxis-groth16` | An encoding of the BN254 Groth16 verifier as a Boolean quadratic system (Section 6.1). |
+| `praxis-metal` | Metal GPU kernels (field, curve, NTT, search) for `GpuMode::All` on Apple Silicon. |
 | `praxis-vcore` | The Verus-verified core: field arithmetic, the scheme algebra, the QAP, the search, the parser, and the correctness proofs. |
 
 ## Modules of `praxis`
@@ -46,6 +47,26 @@ let msg = decrypt(&pp, &ct, &witness)?;                  // witness: Vec<bool>, 
 let file = encrypt_to_writer::<Bn254Backend, _, _, _>(&pp, b"msg", &mut rng, BufWriter::new(File::create(path)?))?;
 let (msg, _) = decrypt_from_reader::<Bn254Backend, _, _>(&pp, BufReader::new(File::open(path)?), &witness)?;
 ```
+
+## GPU mode (Metal)
+
+On Apple Silicon, `praxis` runs the hot paths on the GPU (`crates/praxis-metal`):
+the fixed-base multiplications of `Enc`, and the select-sums, MSMs, QAP quotients,
+and search of `Dec`. `PRAXIS_GPU=off|dec|all` (or `praxis::gpu::set_mode`) selects
+the mode; the default is `all` when a Metal device exists. `--gpu off|dec|all` sets it
+in the benchmark. `crates/praxis-metal/README.md` lists the checks of each GPU result.
+
+Mac Studio (M4 Max, 16 CPU cores, 40-core GPU, 128 GB), paper shape, `lambda100()`:
+
+| Mode | `Enc` | `Dec` | Peak memory |
+|---|---|---|---|
+| CPU, fast | 123.0 s | 138.9 s | 39.4 GB |
+| GPU, fast | 31.3 s | 26.4 s | 26.8 GB |
+| CPU, constant-time | 564.7 s | 139.2 s | 39.7 GB |
+| GPU, constant-time | 69.7 s | 26.5 s | 26.6 GB |
+
+Phases with the GPU (fast): G1 and G2 multiplications 8.7 s and 10.0 s (CPU: 57.7 s and
+53.0 s); search 9.4 s (88.4 s); quotients and cancellation 8.2 s (37.8 s); sums and MSMs 2.5 s (6.4 s).
 
 ## Formal verification
 
