@@ -64,6 +64,40 @@ cargo build --release         # normal build (ghost code is erased)
   exactly when quotients with an allowed remainder satisfy Equation (4).
 - `praxis::qap` and `praxis::domain` call these functions; `praxis::vbridge` copies the limbs of `Fr`.
 
+## The check of GPU quotients (`qcheck.rs`, G3)
+
+The GPU computes `h_key`, `h_oth`, `R_w` (`praxis::gpu_qap`). The GPU code is not verified.
+`qcheck` checks its output at one point `y`. All functions are verified, with no
+`assume`, `admit`, `external_body`, or new axiom.
+
+- `quot_at(p, dm, x, hk, ho, r, y)`: both identities of Equation (4) hold at `y` as `peval`
+  values, and `allowed_rem(p, r)`. `honest_quotient` is the same statement with `peq`.
+- `check_quotients(q, sys, w, hk, ho, r, y, a, b)` takes `a[i] = A_i(y)`, `b[i] = B_i(y)`
+  (the ensures of `Qap::ab_at`). It computes `A_w(y) = sum_i w_i A_i(y)` (`lemma_axbx_lin`),
+  `B_w(y)`, `Z(y)`, `Z_0(y)`, `L_rho(y)` (`Qap::z`, `z0`, `l_rho`), and `hk(y)`, `ho(y)`, `r(y)`
+  (Horner, `ext::eval`). It checks `y != rho`, the lengths, `allowed_check(r)`, and both identities.
+- `check_quotients_vals(q, sys, w, hk, ho, r, y, av, bv, rv, lag)` takes the values `av`, `bv`
+  of `Qap::witness_values` (`wv_upto`) and `lag[k] = L_k(y)` (the ensures of `Qap::lagrange_at`).
+  It computes `A_w(y) = sum_k av[k] L_k(y)` (`lemma_aw_lag`: `lag_comb` interpolates `av`, so
+  `lemma_ax_eval` applies). It skips the constraints, so it is faster than `ab_at`.
+  `praxis::gpu_qap` calls this function.
+- Ensures of both: `ok ==> w.len() == N + 1 && w[0] && hk.len() == D - 1 && ho.len() == D &&
+  r.len() == nu n_c && quot_at(q.sp(), q.spec_qap(sys), bvec(w), hk, ho, r, y)`.
+
+From a pass to the polynomial identities (a paper argument, not checked by Verus):
+
+- Let `E_1 = A_w B_w - L_rho - (h_key Z (X - rho) + Z_0 R_w)` and `E_2 = A_w B_w - (h_oth Z + Z_0 R_w)`.
+  With the checked lengths, `deg E_1, deg E_2 <= 2D - 2`.
+- `praxis::gpu_qap` draws `y` uniformly from `F_q` (ChaCha20 seeded from the OS entropy)
+  and draws it again while `y` is a point of `P`. The GPU never gets `y`, so `y` is independent of
+  `hk`, `ho`, `r`.
+- Schwartz-Zippel: if `E_1 != 0` or `E_2 != 0`, then a pass has probability at most
+  `(2D - 2) / (q - D) <= 2D / q` (about `2^-230` at the paper shape).
+- If `E_1 = E_2 = 0`, then `honest_quotient(p, dm, bvec(w), hk, ho, r)` holds, because
+  `quot_at` has the allowed condition. `proofs/quniq.rs` (`lemma_quot_unique`) then gives
+  `peq` with the quotients of the verified `Qap::witness_polys`. So `Dec` gets the same `Lambda`.
+- On a failed check, `praxis` runs the verified `Qap::witness_polys`.
+
 ## Modules
 
 - `math/ntt_spec.rs`: field laws, sums, `peval` lemmas, roots of unity, the recursive DFT `dft` (`lemma_dft_eval`, `lemma_dft_inv`), and bit reversal.

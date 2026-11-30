@@ -15,6 +15,7 @@
 //! - `ntt`, `domain`: the radix-2 NTT and the bit-reversed domain (W3b).
 //! - `qap`, `qap_wit`: the QAP, its admissible points, `A_i(tau)`, `B_i(tau)`,
 //!   and the witness quotients of Equation (4) (W4).
+//! - `qcheck`: the check of quotients from the GPU at one point (G3).
 //! - `scheme_alg`: the scalar algebra of `Enc` and `Dec` (W5).
 //! - `proofs`: Lemma 4.7 for `Dec`, Lemma 5.4, Lemma 5.5, Theorem 5.6, the mask
 //!   identity, the exact cancellation, and Rust's factored `Comb` (W6).
@@ -39,6 +40,7 @@ pub mod domain;
 pub mod ntt;
 pub mod qap;
 pub mod qap_wit;
+pub mod qcheck;
 pub mod ring;
 pub mod search;
 pub mod spec;
