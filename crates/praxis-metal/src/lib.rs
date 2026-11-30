@@ -13,6 +13,8 @@ mod ctx;
 #[cfg(target_os = "macos")]
 pub use ctx::*;
 #[cfg(target_os = "macos")]
+pub mod ntt;
+#[cfg(target_os = "macos")]
 pub mod search;
 
 /// The Metal source of every kernel, in dependency order.
@@ -20,6 +22,7 @@ pub fn shader_source() -> String {
     [
         include_str!("shaders/field.metal"),
         include_str!("shaders/field_tests.metal"),
+        include_str!("shaders/ntt.metal"),
         include_str!("shaders/search.metal"),
     ]
     .concat()

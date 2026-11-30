@@ -12,6 +12,8 @@ pub mod error;
 pub mod ext;
 pub mod gpu;
 #[cfg(target_os = "macos")]
+pub mod gpu_qap;
+#[cfg(target_os = "macos")]
 pub mod gpu_search;
 pub mod io;
 pub mod kdf;
